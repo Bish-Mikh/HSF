@@ -1,0 +1,15 @@
+LIBRARY xinput1_4
+EXPORTS
+    XInputGetState=ForwardGetState @2
+    XInputSetState=ForwardSetState @3
+    XInputGetCapabilities=ForwardGetCapabilities @4
+    XInputEnable=ForwardEnable @5
+    XInputGetBatteryInformation=ForwardGetBatteryInformation @7
+    XInputGetKeystroke=ForwardGetKeystroke @8
+    XInputGetAudioDeviceIds=ForwardGetAudioDeviceIds @10
+    ForwardGetStateEx @100 NONAME
+    ForwardWaitForGuideButton @101 NONAME
+    ForwardCancelGuideButtonWait @102 NONAME
+    ForwardPowerOffController @103 NONAME
+    ForwardGetBaseBusInformation @104 NONAME
+    ForwardGetCapabilitiesEx @108 NONAME

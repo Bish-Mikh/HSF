@@ -1,0 +1,15 @@
+build/
+out/
+x64/
+Debug/
+Release/
+.vs/
+*.dll
+*.exe
+*.addon64
+*.addon32
+*.lib
+*.pdb
+*.fatbin
+*.ptx
+Streamline SDK/
