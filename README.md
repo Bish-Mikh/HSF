@@ -26,3 +26,11 @@ Built on **HSF v0.12.0**, this branch (`v0.12.0-fractional-research`) integrates
 - `BUILD-HSF/` â€” ReShade add-on C++/CUDA/HLSL source, CMake configuration, and native UI kernels.
 - `BUILD-Standalone/` â€” Standalone multi-proxy loader source and PowerShell build scripts.
 - `LICENSE` â€” PolyForm Noncommercial License 1.0.0 (preserved verbatim from upstream).
+
+## Experimental Research & Open Problem (Paused Track)
+
+In addition to the Smart Upper-Edge Integer Snap path used for smooth daily VRR delivery, this branch preserves the full **continuous fractional ratio scheduler** (`BUILD-HSF/HSF/src/fractional_fg.cpp`, `dfg_clamp_policy.h`, `pacing_policy.h`, `sub2_pacing_probe.h`, and `BUILD-Standalone/Standalone/src/fractional_fg.cpp`).
+
+- **What works:** Stable continuous fractional target scheduling (`1.00x - 6.00x`), sub-2x activation/completion guards, and dynamic headroom tracking across both the ReShade add-on and standalone targets.
+- **Open limitation (paused):** Under pure non-integer fractional cadence distribution, frame delivery is functionally stable but does not achieve 100% glass-smooth visual fluidity due to inherent non-integer interval distribution jitter. Because of this trade-off, daily use pivots to Smart Upper-Edge Integer Snap + Reflex VRR capping.
+- **Contributions / ideas welcome:** This pure fractional cadence track is documented here as a paused research baseline—if you have ideas on smoother non-integer present pacing or distribution algorithms, feel free to fork or open a discussion.
