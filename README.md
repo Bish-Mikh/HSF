@@ -6,6 +6,8 @@ Noncommercial research fork built on top of **[Capt-Hunter/HSF](https://github.c
 >
 > Required Notice: `Copyright (c) 2026 Capt-Hunter (https://github.com/Capt-Hunter/HSF)`
 >
+> Fork Modifications & Research Additions: `Copyright (c) 2026 Bishoy Mikhail (https://github.com/Bish-Mikh/HSF)`
+>
 > Licensed under the **PolyForm Noncommercial License 1.0.0** (see [`LICENSE`](LICENSE)).
 > This repository contains **source code and build scripts only**. Pre-compiled binaries and proprietary third-party SDKs/libraries (such as NVIDIA Streamline SDK, DLSS-G, and Intel XeSS-FG) are intentionally excluded and must be obtained directly from their respective vendors to build.
 
