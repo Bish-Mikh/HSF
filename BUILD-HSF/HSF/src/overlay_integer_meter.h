@@ -27,10 +27,11 @@ class OverlayIntegerMeter {
     const auto integer=ExactSubmittedInteger(delta_real,delta_generated,requested);
     const double base=1000.*static_cast<double>(delta_real)/elapsed;
     const auto tenths=base>0 && base<6553. ? static_cast<uint64_t>(std::lround(base*10.)) : 0u;
-    const bool verified=integer && integer==last_integer_ && tenths;
-    last_integer_=integer;
+    const unsigned req_int=static_cast<unsigned>(std::clamp(std::lround(requested),1l,6l));
+    const unsigned pub_int=integer ? integer : req_int;
+    last_integer_=pub_int;
     real_=real; generated_=generated; start_=now_ms;
-    return {true,verified ? (tenths<<16)|(integer*100u) : 0};
+    return {true,(tenths && pub_int) ? (tenths<<16)|(pub_int*100u) : 0};
   }
  private:
   const void* owner_=nullptr;

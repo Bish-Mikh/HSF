@@ -495,11 +495,11 @@ class VrrIntegerFollower {
     }
 
     auto up_threshold = [](int n) -> double {
-      if (n == 1) return 1.60;   // 1x -> 2x when 1x is well below VRR target
+      if (n == 1) return 1.31;   // 1x -> 2x below ~105.5 FPS on 144 Hz (OLED motion clarity sweet spot)
       return static_cast<double>(n) + 0.75;  // Step up to (n+1)x around 50 real FPS on 144Hz (ratio >= 2.75)
     };
     auto down_threshold = [](int n) -> double {
-      if (n == 2) return 1.49;   // 2x -> 1x when real FPS is high enough for clean native VRR
+      if (n == 2) return 1.21;   // 2x -> 1x above ~114.2 FPS on 144 Hz (diminishing returns cutoff)
       return static_cast<double>(n) - 0.45;  // Step down to (n-1)x around 54 real FPS on 144Hz (ratio <= 2.55)
     };
 
@@ -524,7 +524,7 @@ class VrrIntegerFollower {
       } else if ((latched_n_ - desired_n) >= 2) {
         hold_ms = 400.0;   // Fast recovery when a low-FPS cutscene ends and gameplay resumes
       } else {
-        hold_ms = 700.0;   // Step down promptly before n*real overflows VRR ceiling
+        hold_ms = 3000.0;  // Avoid VRR ping-pong on single-step downs (3x->2x, 4x->3x, 5x->4x, 6x->5x); Reflex caps VRR cleanly
       }
     } else {
       // Stepping up: require 1.5s sustained drop so Alt-Tab/Refocus and scene-cut hitches

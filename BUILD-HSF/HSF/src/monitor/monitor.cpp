@@ -290,7 +290,7 @@ GameNumbers ReadNumbers() {
   const bool on = s.generating != 0;
   n.out = on ? Format(L"%.0f", s.out_fps) : L"OFF";
   n.out_ms = on && s.out_fps > 0.f ? Format(L"%.1f MS", 1000.f / s.out_fps) : L"-- MS";
-  if (on) n.times = s.multiplier_exact > 0.f ? Format(L"%.2fX", s.multiplier_exact) : Format(L"%uX", s.multiplier);
+  if (on) n.times = Format(L"%uX", s.multiplier_exact > 0.f ? static_cast<unsigned>(std::clamp(std::lround(s.multiplier_exact), 1l, 6l)) : s.multiplier);
   n.base = Format(L"%.0f", s.base_fps);
   n.base_ms = s.base_fps > 0.f ? Format(L"%.1f MS", 1000.f / s.base_fps) : L"-- MS";
   n.low = s.low_fps > 0.f ? Format(L"%.0f", s.low_fps) : L"";
@@ -856,7 +856,7 @@ std::wstring StateText() {
   if (g_view.quiet) return L"NO NEW FRAMES // PAUSED OR MINIMISED";
   static const wchar_t* const PACES[] = {L"", L" // SMOOTH", L" // UNEVEN", L" // HITCHING"};
   const std::wstring pace = PACES[std::min(static_cast<uint32_t>(s.pace), 3u)];
-  if (s.generating != 0) return Wide(s.engine) + (s.multiplier_exact > 0.f ? Format(L" %.2fX", s.multiplier_exact) : Format(L" %uX", s.multiplier)) + L" // " + Wide(s.motion) + pace;
+  if (s.generating != 0) return Wide(s.engine) + Format(L" %uX", s.multiplier_exact > 0.f ? static_cast<unsigned>(std::clamp(std::lround(s.multiplier_exact), 1l, 6l)) : s.multiplier) + L" // " + Wide(s.motion) + pace;
   return (s.note_kind == link::Note::problem ? L"PROBLEM" : s.enabled != 0 ? L"WAITING" : L"FRAME GENERATION OFF") + pace;
 }
 

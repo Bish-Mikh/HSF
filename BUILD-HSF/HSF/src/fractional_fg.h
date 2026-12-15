@@ -83,5 +83,6 @@ bool ShouldIndirectDisplaySleep(bool indirect, bool foreground, bool indirect_re
                                 uint32_t requested_mode, uint64_t now_tick_ms,
                                 uint64_t last_native_sleep_tick_ms);
 DisplayContext QueryMonitorInfo(void* monitor);
+bool NonVrrActive();
 
 }  // namespace hsf::fractional

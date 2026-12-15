@@ -1,4 +1,4 @@
-﻿// See sl_bring.h. Streamline is loaded by hand and its calls looked up by name, so the add-on keeps loading in games and folders that have none.
+// See sl_bring.h. Streamline is loaded by hand and its calls looked up by name, so the add-on keeps loading in games and folders that have none.
 #include "sl_bring.h"
 #include "hsf_log.h"
 #include "version.h"
@@ -1032,6 +1032,55 @@ void ApplyReflex(bool dynamic) {
   }
 }
 
+// === Anti-Present-Stall Guard (production) ===
+// Shifts GPU-bound DXGI/DLSS-G Present stalls (> 2.5 ms) back into pre-input sleep
+// before eSimulationStart so Reflex pipeline latency stays low with zero FPS loss.
+double g_anti_stall_target_sleep_ms = 0.0;
+double g_anti_stall_last_total_sleep_ms = 0.0;
+double g_anti_stall_ema_frame_ms = 0.0;
+double g_anti_stall_last_ts = 0.0;
+
+void AntiStallPreciseSleepMs(double ms) {
+  if (ms <= 0.0) return;
+  const double end = NowMs() + ms;
+  if (ms > 2.0) {
+    Sleep(static_cast<DWORD>(ms - 1.5));
+  }
+  while (NowMs() < end) {
+    YieldProcessor();
+  }
+}
+
+void AntiStallObservePresent(HRESULT hr, double present_ms) {
+  const double now = NowMs();
+  if (g_anti_stall_last_ts > 0.0) {
+    const double dt = now - g_anti_stall_last_ts;
+    if (dt > 1.0 && dt < 100.0) {
+      g_anti_stall_ema_frame_ms = (g_anti_stall_ema_frame_ms > 0.0)
+          ? (g_anti_stall_ema_frame_ms * 0.9 + dt * 0.1) : dt;
+    }
+  }
+  g_anti_stall_last_ts = now;
+
+  if (hr != S_OK || !g_generating.load(std::memory_order_relaxed) ||
+      !g_sleep_on.load(std::memory_order_relaxed) ||
+      g_indirect_display.load(std::memory_order_relaxed) ||
+      fractional::NonVrrActive()) {
+    g_anti_stall_target_sleep_ms = 0.0;
+    return;
+  }
+
+  if (present_ms > 2.5) {
+    const double excess = present_ms - 1.5;
+    const double desired = g_anti_stall_last_total_sleep_ms + std::min(excess * 0.6, 5.0);
+    const double max_safe = (g_anti_stall_ema_frame_ms > 8.0)
+        ? std::min(22.0, g_anti_stall_ema_frame_ms - 5.5) : 18.0;
+    g_anti_stall_target_sleep_ms = std::clamp(desired, 0.0, std::max(0.0, max_safe));
+  } else if (present_ms <= 2.0) {
+    g_anti_stall_target_sleep_ms = std::max(0.0, g_anti_stall_target_sleep_ms - 0.12);
+  }
+}
+
 void BeginFrame(bool sleep, bool dynamic) {
   ApplyReflex(dynamic);
   g_token = nullptr;
@@ -1054,7 +1103,19 @@ void BeginFrame(bool sleep, bool dynamic) {
     g_last_reflex_sleep_ms = slept;
     g_times.sleep_sum += slept;
     g_times.sleep_worst = std::max(g_times.sleep_worst, slept);
+    if (g_generating.load(std::memory_order_relaxed) && !indirect && !fractional::NonVrrActive() && g_anti_stall_target_sleep_ms > 0.5) {
+      const double extra = g_anti_stall_target_sleep_ms - slept;
+      if (extra > 0.25 && extra <= 20.0) {
+        const double t0 = NowMs();
+        AntiStallPreciseSleepMs(extra);
+        const double actual_extra = NowMs() - t0;
+        g_last_reflex_sleep_ms += actual_extra;
+        g_times.sleep_sum += actual_extra;
+        g_times.sleep_worst = std::max(g_times.sleep_worst, g_last_reflex_sleep_ms);
+      }
+    }
   }
+  g_anti_stall_last_total_sleep_ms = g_last_reflex_sleep_ms;
   Mark(sl::PCLMarker::eSimulationStart);
   if (g_pcl_ping_pending.exchange(false, std::memory_order_relaxed)) {
     const auto result = g_sl_marker(sl::PCLMarker::ePCLatencyPing, *g_token);
@@ -1425,6 +1486,7 @@ void AfterPresent(HRESULT hr, double present_ms) {
   }
   g_presented.fetch_add(1);
   g_presented_total.fetch_add(1, std::memory_order_relaxed);
+  AntiStallObservePresent(hr, present_ms);
   BeginFrame(true, g_options.on && g_options.dynamic_fg);
 }
 

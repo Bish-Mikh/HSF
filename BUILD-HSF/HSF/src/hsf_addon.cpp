@@ -7366,7 +7366,7 @@ void DrawModStack(const MenuView& now, const StackScan& scan) {
     char status[48];
 #ifdef HSF_SL_GAME
     const auto dynamic = now.bring ? hsf::fractional::Read() : hsf::fractional::Stats{};
-    if (dynamic.target && dynamic.measured) std::snprintf(status, sizeof(status), "SUBMITTED %.2fX", dynamic.multiplier);
+    if (dynamic.target && dynamic.measured) std::snprintf(status, sizeof(status), "SUBMITTED %dX", std::clamp(static_cast<int>(std::lround(dynamic.multiplier)), 1, 6));
     else
 #endif
       std::snprintf(status, sizeof(status), "GENERATING %uX", FramesInUse() + 1);
@@ -9522,11 +9522,12 @@ void DrawOverlay(bool advanced) {
   if (dynamic_mode && (v.dxgi_output_measurement || dynamic_info.measured)) {
     const float actual_base=v.dxgi_output_measurement ? readout_base : dynamic_info.real_fps;
     const float actual_generated=v.dxgi_output_measurement ? std::max(0.f,readout-readout_base) : dynamic_info.generated_fps;
-    std::snprintf(line2, sizeof(line2), "%.1f REAL // %.1f GEN // %.2fX",actual_base,actual_generated,
-                  actual_base>0.f ? 1.f+actual_generated/actual_base : 0.f);
+    const float raw_mult = actual_base>0.f ? 1.f+actual_generated/actual_base : 1.f;
+    std::snprintf(line2, sizeof(line2), "%.1f REAL // %.1f GEN // %dX",actual_base,actual_generated,
+                  std::clamp(static_cast<int>(std::lround(raw_mult)), 1, 6));
   }
   else if (advanced && !dynamic_mode)
-    std::snprintf(line2, sizeof(line2), "%.1f BASE // %.2fX", readout_base, readout_base > 0.f ? readout / readout_base : 0.f);
+    std::snprintf(line2, sizeof(line2), "%.1f BASE // %dX", readout_base, std::clamp(static_cast<int>(std::lround(readout_base > 0.f ? readout / readout_base : 1.f)), 1, 6));
   else
     std::snprintf(line2, sizeof(line2), "BASE %.0f", readout_base);
   Spaced(draw, ImVec2(lx, y + big - text * 2.35f), text, caption, c::TEXT);

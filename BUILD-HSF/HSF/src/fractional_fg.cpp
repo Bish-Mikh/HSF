@@ -1753,4 +1753,9 @@ DisplayContext QueryMonitorInfo(void* monitor) {
   return out;
 }
 
+bool NonVrrActive() {
+  return non_vrr_clamp_active.load(std::memory_order_relaxed) &&
+         !vrr_follower_active.load(std::memory_order_relaxed);
+}
+
 }  // namespace hsf::fractional
