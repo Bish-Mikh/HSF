@@ -9526,8 +9526,14 @@ void DrawOverlay(bool advanced) {
     std::snprintf(line2, sizeof(line2), "%.1f REAL // %.1f GEN // %dX",actual_base,actual_generated,
                   std::clamp(static_cast<int>(std::lround(raw_mult)), 1, 6));
   }
-  else if (advanced && !dynamic_mode)
-    std::snprintf(line2, sizeof(line2), "%.1f BASE // %dX", readout_base, std::clamp(static_cast<int>(std::lround(readout_base > 0.f ? readout / readout_base : 1.f)), 1, 6));
+  else if (advanced && !dynamic_mode) {
+    const float raw_mult = readout_base > 0.f ? readout / readout_base : 1.f;
+    const float rounded = std::clamp(std::round(raw_mult), 1.f, 6.f);
+    if (std::fabs(raw_mult - rounded) > 0.08f && raw_mult > 1.15f && raw_mult < 6.25f)
+      std::snprintf(line2, sizeof(line2), "%.1f BASE // %.1fX", readout_base, raw_mult);
+    else
+      std::snprintf(line2, sizeof(line2), "%.1f BASE // %dX", readout_base, static_cast<int>(rounded));
+  }
   else
     std::snprintf(line2, sizeof(line2), "BASE %.0f", readout_base);
   Spaced(draw, ImVec2(lx, y + big - text * 2.35f), text, caption, c::TEXT);
@@ -9899,7 +9905,7 @@ void OnMonitorFrame(effect_runtime* runtime) {
   const bool dyn_avail = (v.bring || helper_dyn) && !FgEngine().running;
   m.dynamic_available = dyn_avail ? 1u : 0u;
   m.multiplier_pick = (dyn_avail && g_dynamic_fractional) ? 7u : (g_dlssg_frames + 1u);
-  m.multiplier_exact = (v.generating && dyn_avail && g_dynamic_fractional && v.base_fps > 0.f && v.out_fps > 0.f)
+  m.multiplier_exact = (v.generating && v.base_fps > 0.f && v.out_fps > 0.f)
                            ? (v.out_fps / v.base_fps) : 0.f;
   m.multiplier_off = MultipliersOff(v.max_frames, XmxNow());
   m.multiplier_elsewhere = ModSetsMultiplier(OlderCardModNow()) ? 1 : 0;
