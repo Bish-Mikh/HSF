@@ -165,7 +165,8 @@ size_t head = 0, queued = 0;
 uint32_t next_index = 1;
 void* selector_owner = nullptr;
 Stats stats;
-std::atomic<bool> installed{false}, refused{false};
+std::atomic<bool> installed{false}, refused{false}, bundled_plugin_rejected{false};
+HMODULE rejected_bundled_provider = nullptr;
 std::atomic<bool> saw_supported_compute{false}, verified_provider_ready{false};
 bool armed = false;
 double next_check = 0, now = 0, resume_at = 0, last_real = 0, smooth_ms = 0;
@@ -1812,9 +1813,15 @@ void InstallProvider(size_t index, HMODULE module, void (*log)(const char*)) {
 
 void UpdateProviders(void (*log)(const char*)) {
   if (!provider_modules[0]) {
-    HMODULE bundled = nullptr;
-    GetModuleHandleExW(0, L"nvngx_dlssg.dll", &bundled);
-    InstallProvider(0, bundled, log);
+    const HMODULE seen = GetModuleHandleW(L"nvngx_dlssg.dll");
+    if (seen && seen != rejected_bundled_provider) {
+      HMODULE bundled = nullptr;
+      if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                             reinterpret_cast<LPCWSTR>(seen), &bundled)) {
+        InstallProvider(0, bundled, log);
+        if (!provider_modules[0]) rejected_bundled_provider = seen;
+      }
+    }
   }
   if (!provider_modules[1])
     InstallProvider(1, FindCachedModule(L"160_E658700.bin", L"\\dlssg\\versions\\"), log);
@@ -1825,14 +1832,27 @@ void TryInstall(void (*log)(const char*)) {
   // Match its model family because several unrelated plugins share that name.
   HMODULE sl = FindCachedModule(L"1B0_E658703.dll", L"\\sl_dlss_g_0\\versions\\");
   const bool cached = sl != nullptr;
-  if (!sl && !GetModuleHandleExW(0, plugin.name, &sl)) return;
+  if (!sl) {
+    if (bundled_plugin_rejected.load(std::memory_order_acquire)) return;
+    if (!GetModuleHandleExW(0, plugin.name, &sl)) return;
+  }
   auto* selector = reinterpret_cast<uint8_t*>(sl) + plugin.offset;
   auto* present = reinterpret_cast<uint8_t*>(sl) + 0x46850;
   native_log = log;
   if (!MatchesHash(sl, plugin.sha256) ||
       std::memcmp(selector, select_entry, sizeof(select_entry)) ||
-      std::memcmp(present, present_entry, sizeof(present_entry)) ||
-      !hooks.Add("Streamline fractional selector", selector, reinterpret_cast<void*>(OnSelect), reinterpret_cast<void**>(&select_original), log) ||
+      std::memcmp(present, present_entry, sizeof(present_entry))) {
+    FreeLibrary(sl);
+    if (!cached) {
+      bundled_plugin_rejected.store(true, std::memory_order_release);
+      log("Dynamic Fractional: bundled sl.dlss_g.dll is not the verified build; waiting for driver-cached plugin.");
+    } else {
+      refused = true;
+      log("Dynamic Fractional: unsupported or modified cached DLL; using stock NVIDIA Dynamic.");
+    }
+    return;
+  }
+  if (!hooks.Add("Streamline fractional selector", selector, reinterpret_cast<void*>(OnSelect), reinterpret_cast<void**>(&select_original), log) ||
       !hooks.Add("Native Streamline Present", present, reinterpret_cast<void*>(OnNativePresent), reinterpret_cast<void**>(&present_original), log)) {
     hooks.RemoveAll(log);
     FreeLibrary(sl);
