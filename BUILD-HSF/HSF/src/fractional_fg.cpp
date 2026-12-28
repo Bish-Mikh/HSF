@@ -764,17 +764,16 @@ void OnSelect(void* context, uint32_t* output) {
   stats.sub2_demand = static_cast<float>(sub2_demand);
   stats.sub2_latched = retained;
 
-  const bool can_probe = sub2::Available() && stats.reflex_driven && dfg_clamp_engaged;
+  const bool vrr_follower_enabled = ReadVrrFollowerToggle(now);
+  const bool eligible_vrr_follower = vrr_follower_enabled;
+  const bool can_probe = !eligible_vrr_follower && sub2::Available() && stats.reflex_driven && dfg_clamp_engaged;
   const bool metered_2x = matching_group && native_slots == 2 && (stats.vendor_dynamic || confirmed_driver_cap.Value());
-  if (retained) sub2_probe.Reset();
+  if (retained || eligible_vrr_follower) sub2_probe.Reset();
   else sub2_probe.Select(target, ratio, desired, can_probe && (sub2_probe.Active() || (metered_2x && paced_group)), now);
 
   last_desired_diag = desired;
   last_sub2_latched_diag = retained;
   last_sub2_probe_diag = sub2_probe.Active();
-
-  const bool vrr_follower_enabled = ReadVrrFollowerToggle(now);
-  const bool eligible_vrr_follower = vrr_follower_enabled && !monitor_indirect;
   const double whole = std::round(desired);
   if (!eligible_vrr_follower &&
       ShouldDeferUnstableSub2(sub2::Available(), stable, retained, clamp_was_active, desired)) {
@@ -878,7 +877,7 @@ void OnSelect(void* context, uint32_t* output) {
   if (eligible_vrr_follower) {
     // Scale raw_bounded from display refresh (144) to vrr_target_out (138.24) unless already using uncapped_ratio_snap.
     double vrr_input_ratio = raw_bounded;
-    if (target > 1.0 && vrr_target_out > 1.0 && !(cur_snap >= 2u && uncapped_ratio_snap > 0.05 && raw_bounded <= uncapped_ratio_snap + 1e-4)) {
+    if (!monitor_indirect && target > 1.0 && vrr_target_out > 1.0 && !(cur_snap >= 2u && uncapped_ratio_snap > 0.05 && raw_bounded <= uncapped_ratio_snap + 1e-4)) {
       vrr_input_ratio = raw_bounded * (vrr_target_out / static_cast<double>(target));
     }
     const double vrr_ratio = vrr_follower.Select(true, vrr_input_ratio, 1.0, ceiling, now);
@@ -937,7 +936,7 @@ void OnSelect(void* context, uint32_t* output) {
     }
     return static_cast<float>(uniform);
   };
-  if (ratio < 2.0 || (retained && ratio == 2.0)) {
+  if (!vrr_follower_snapped && (ratio < 2.0 || (retained && ratio == 2.0))) {
     const bool real_only = slots == 1;
     const float phase = real_only ? .5f : aligned_phase(0, 2);
     bool repeated = false;
