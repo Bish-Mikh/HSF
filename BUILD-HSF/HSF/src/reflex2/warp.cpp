@@ -4412,7 +4412,7 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         const float eff_threshold = g_settings.hud_threshold > 0.0f
             ? std::max(0.001f, g_settings.hud_threshold)
             : (exact_copy ? 0.008f : 0.03f);
-        const bool bind_prev_mask = (mode == 1u && strict_flag == 0u && g_dev.pso_coverage_fg_fast && f.previous_ok && f.previous_ui);
+        const bool bind_prev_mask = ((mode == 1u && g_dev.pso_coverage_fg_fast) || mode == 4u) && strict_flag == 0u && f.previous_ok && f.previous_ui;
         if (bind_prev_mask) {
             write_srv(base + kCovSrv + 2, f.previous_ui.Get(), kFgLayerFormat);
         }
@@ -4908,7 +4908,9 @@ void dispatch_carry(Prep& p, uint32_t stage, const float* m, uint32_t flags = 0)
     D3D12_RESOURCE_BARRIER u[2] = {};
     UINT nu = 0;
     if (stage == 0 || stage == 1) {
-        u[nu].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; u[nu++].UAV.pResource = f.shown_map.Get();
+        if ((flags & 4u) == 0u && f.shown_map) {
+            u[nu].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; u[nu++].UAV.pResource = f.shown_map.Get();
+        }
         if ((flags & 1u) == 0u && f.drawn_map) {
             u[nu].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; u[nu++].UAV.pResource = f.drawn_map.Get();
         }
@@ -4917,7 +4919,7 @@ void dispatch_carry(Prep& p, uint32_t stage, const float* m, uint32_t flags = 0)
     } else {
         u[nu].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; u[nu++].UAV.pResource = f.out.Get();
     }
-    L->ResourceBarrier(nu, u);
+    if (nu) L->ResourceBarrier(nu, u);
 }
 // Phase 5.1: Specialized carry_3 dispatch (mode 1: 16x16 + exact MinMax tile proof, mode 2: 8x8 + exact MinMax tile proof, mode 3: verify diff).
 bool dispatch_carry_patch(Prep& p, const float* m, int mode) {
@@ -5032,6 +5034,8 @@ bool record_carry(Prep& p, const float* m) {
     if (!f.drawn_map) f.drawn_map = make_texture(p.w, p.h, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"HSF Reflex 2 drawn map");
     if (!f.shown_map || !f.drawn_map) return false;
     const bool need_drawn = (p.fg_t < 1.0f);
+    const bool need_shown = (p.hudless && p.hud_match == 2 && g_settings.carry_debug_mode != 1);
+    if (!need_drawn && !need_shown) return false;
     ID3D12Resource* const carry_src_depth = p.active_depth ? p.active_depth : f.depth.Get();
     ID3D12Resource* const carry_out_depth = need_drawn ? f.depth.Get() : carry_src_depth;
     write_srv(p.base + UINT(kCarrySrv), carry_src_depth, kWarpDepthFormat);
@@ -5040,13 +5044,13 @@ bool record_carry(Prep& p, const float* m) {
         write_srv(at + 2, p.masked ? f.mask.Get() : nullptr, kMaskFormat);
         write_srv_raw(at + 3, p.slot->matrix.Get(), 128);
     }
-    write_srv(p.base + kCarrySrv + 1, p.hud_used ? f.ui.Get() : nullptr, kWarpFormat);
+    write_srv(p.base + kCarrySrv + 1, (need_shown && p.hud_used) ? f.ui.Get() : nullptr, kWarpFormat);
     write_srv(p.base + kPatchSrv + 1, p.hudless, typed_format(f.format));
     write_uav(p.base + kCarryUav, f.shown_map.Get(), DXGI_FORMAT_R32_UINT);
     write_uav(p.base + kCarryUav + 1, f.drawn_map.Get(), DXGI_FORMAT_R32_UINT);
     write_uav(p.base + kCarryUav + 2, f.depth.Get(), kWarpDepthFormat);
     write_uav(p.base + kCarryUav + 3, f.out.Get(), kWarpFormat);
-    const uint32_t carry_flags = ((!need_drawn && g_settings.carry_opt_drawn) ? 1u : 0u) | (g_settings.zero_motion_opt ? 2u : 0u);
+    const uint32_t carry_flags = ((!need_drawn && g_settings.carry_opt_drawn) ? 1u : 0u) | (g_settings.zero_motion_opt ? 2u : 0u) | (!need_shown ? 4u : 0u);
     prof_mark(p.L, p.slot_index, PROF_CARRY_0, false);
     dispatch_carry(p, 0, m, carry_flags);
     prof_mark(p.L, p.slot_index, PROF_CARRY_0, true);
@@ -5294,7 +5298,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
     float own[32];
     bool carried = false;
     bool tdiag_cid = false;
-    if (!big_ui && timed && carry_matrices(p, cam, own)) {
+    if (!big_ui && timed && p.fg_t < 1.0f && carry_matrices(p, cam, own)) {
         // Phase 5.2/5.4: On clean frames (fixed pose, no Late-Latching Ã¢â‚¬â€ GEN or hybrid REAL), skip carry when both warp and carry are identity.
         const bool clean_id = g_settings.zero_motion_opt && (in.route == WarpRoute::clean) &&
                               is_identity_4x4(g_lw.fixed.matrix) && is_identity_4x4(own);

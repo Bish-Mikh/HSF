@@ -231,11 +231,7 @@ const Step STEPS[] = {
      "OFF: HSF uses only what the game sends its Streamline. Games that send their own\n"
      "motion lose nothing; others fall back to HSF's flow.\n\n"
      "Applies after a game restart."},
-    {"R1_reflex2", "REFLEX 2",
-     "Games with their own Streamline, with REFLEX 2 on.\n\n"
-     "ON: the REFLEX 2 button works. It starts NVIDIA's Frame Warp on the game's own DLSS.\n\n"
-     "OFF: no REFLEX 2 in this game. Everything else works as before.\n\n"
-     "Applies after a game restart."},
+
     {"H1_plugin", "PLUGIN HOOK",
      "Games with their own Streamline.\n\n"
      "ON: HSF takes DLSS-G's settings call where Streamline asks DLSS-G's plugin\n"

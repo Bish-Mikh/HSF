@@ -3758,11 +3758,6 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RES
 // Reflex 2 on HSF's own Streamline route, right after the frame's feed: HSF's camera from the mouse and the flow, then the warp (reflex2.h BringFrame).
 // With frame generation on it waits: these frames are DLSS-G's real ones, before it makes the others from them, and warping them first would break that.
 void Reflex2BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
-  static bool marked = false;
-  if (g_reflex2 && !marked && (GetModuleHandleW(L"_nvngx.dll") != nullptr || GetModuleHandleW(L"nvngx.dll") != nullptr)) {
-    marked = true;
-    hsf::safetry::Begin("R1_reflex2");
-  }
   const bool fg = FgNow();
   const bool apex_mode = hsf::slbring::GetStats().apex_mode;
   hsf::reflex2::SetEnabled(g_reflex2);
@@ -3792,7 +3787,6 @@ void Reflex2BringFrame(effect_runtime* runtime, device* dev, resource target, D3
 bool g_sl_optical = false;
 bool g_sl_ngx = false;        // the NGX reader runs on this route (NgxInput=1, and the safe try allows it)
 bool g_sl_warp = false;       // Reflex 2 can run on this route. It needs the NGX hooks too, but none of the reader's copies, so it does not depend on g_sl_ngx
-int g_sl_warp_off = hsf::safetry::ON;  // why it cannot: its own safe-try step is off (OFF_AFTER_CRASH, OFF_BY_PLAYER)
 // No copies of a DLSS call that comes out of the game's own Streamline: HSF has its vectors and depth from there already, and one such call in AC Shadows' loading screen
 // made frame generation start there.
 bool SkipNgxCopies() { return !g_sl_ngx || hsf::slgame::InGameDlssEvaluate(); }
@@ -3804,17 +3798,13 @@ void DriveMotionChoice() {
   if (flowing) g_dlss_seen = true;
   bool ngx_fresh = false;
   // New ways on this route: the safe try marks them before they are first used here, and turns one off for this game if a launch dies while it is in use.
-  static bool s_ngx_there = false, s_marked = false, s_warp_marked = false;
+  static bool s_ngx_there = false, s_marked = false;
   if (!s_ngx_there) s_ngx_there = GetModuleHandleW(L"_nvngx.dll") != nullptr || GetModuleHandleW(L"nvngx.dll") != nullptr;
   if (g_sl_ngx && s_ngx_there && !s_marked) {
     s_marked = true;
     hsf::safetry::Begin("T2_ngx_game_streamline");
   }
   const bool warp = g_sl_warp && g_reflex2;
-  if (warp && s_ngx_there && !s_warp_marked) {
-    s_warp_marked = true;
-    hsf::safetry::Begin("R1_reflex2");
-  }
   if (g_sl_ngx || warp) hsf::ngx::Poll();
   if (g_sl_ngx) {
     hsf::safetry::Tick();
@@ -8702,13 +8692,7 @@ bool DrawReflex2() {
   static const bool relimiter = GetModuleHandleW(L"relimiter.addon64") != nullptr || GetModuleHandleW(L"relimiter.addon") != nullptr ||
                                 GetModuleHandleW(L"relimiter.addon32") != nullptr;
   if (relimiter && g_reflex2) ui::SmallWrapped("RELIMITER IS NOT SUPPORTED WITH REFLEX 2 YET // EXPECT LOW FPS", c::AMBER);
-  if (warp.state == State::NOT_HERE && g_sl_warp_off != hsf::safetry::ON) {
-    const bool crash = g_sl_warp_off == hsf::safetry::OFF_AFTER_CRASH;
-    if (hovered) ImGui::SetTooltip("%s\n\nOff in this game: %s.\nTo try it again: ADVANCED, CRASH PROTECTION, REFLEX 2 on, then restart the game.", WHAT,
-                                   crash ? "an earlier launch crashed while it was starting" : "you turned it off in CRASH PROTECTION");
-    ui::SmallWrapped(crash ? "REFLEX 2 IS OFF AFTER A CRASH // TURN IT BACK ON IN CRASH PROTECTION, THEN RESTART" : "REFLEX 2 IS OFF IN CRASH PROTECTION", g_reflex2 ? c::AMBER : c::FAINT);
-    return changed;
-  }
+
   if (warp.state == State::NOT_HERE) {
     if (hovered) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a Direct3D 12 game.", WHAT);
     return changed;
@@ -9561,6 +9545,7 @@ void DrawPanel(effect_runtime* runtime) {
       ui::SettingLabel("SCORE GUARD");
       if (ui::Toggle("##guard", &g_sl_score_guard)) changed = true;
     }
+
     if (now.bring) {
       ui::Rule();
       ui::Caps("STREAMLINE // APPLIES AFTER A GAME RESTART", c::DIM, 0.8f);
@@ -10800,9 +10785,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         g_ngx_input = GetPrivateProfileIntW(L"HSF", L"NgxInput", 1, g_ini_path) != 0;
         if (g_ngx_input) hsf::ngx::Start(&hsf::slbring::LogLine);
         // Reflex 2 with HSF's own Streamline: the game gives no camera, so HSF makes one from the mouse and its flow (reflex2/flow_camera.h).
-        g_sl_warp = g_ngx_input && hsf::safetry::Allowed("R1_reflex2");
+        g_sl_warp = g_ngx_input;
         if (g_sl_warp) hsf::reflex2::Start(g_ini_path, g_sl_folder);
-        else if (g_ngx_input) g_sl_warp_off = hsf::safetry::State("R1_reflex2");
       }
       if (g_sl_game) {
         wchar_t log_path[MAX_PATH];
@@ -10817,9 +10801,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
           // Its lines go through Log. The hook patcher hands them over with no lock held (hook_patch.h).
           if (g_ngx_input) hsf::ngx::Start(&Log);
           hsf::ngx::SetSkipCopies(&SkipNgxCopies);
-          g_sl_warp = g_ngx_input && hsf::safetry::Allowed("R1_reflex2");
+          g_sl_warp = g_ngx_input;
           if (g_sl_warp) hsf::reflex2::Start(g_ini_path, g_sl_folder);
-          else if (g_ngx_input) g_sl_warp_off = hsf::safetry::State("R1_reflex2");
         }
       }
 #endif

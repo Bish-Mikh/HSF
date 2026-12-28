@@ -97,7 +97,7 @@ struct Settings {
     int camera_check = 1;
     // Phase 2.2: lossless skip of drawn_map clear/write when carry_2 is not needed (REAL frames), and isolated carry_3 debug toggle.
     bool carry_opt_drawn = true;  // Reflex2CarryOptDrawn: 1 skip unused drawn_map on REAL (default), 0 original path
-    int carry_debug_mode = 0;     // Reflex2CarryDebugMode: 0 full kCarry path (default), 1 disable carry_3 only
+    int carry_debug_mode = 0;     // Reflex2CarryDebugMode: 0 full kCarry path on GEN frames (default), 1 disable carry_3 + skip_shown
     int diag_dump = 0;            // Reflex2DiagDump: 0 off (default), 1 F8 captures 7-stage HDR group (REAL+GEN1+GEN2), 2 auto after 180 frames
     int carry_patch_mode = 1;     // Reflex2CarryPatchMode: 0 original carry_3 (fallback), 1 Single-Pass Sp16 (default), 2 Single-Pass Sp8, 3 verify diff (Sp16/Sp8 vs Orig)
     int zero_copy_fg_depth = 1;   // Reflex2ZeroCopyFgDepth: 1 eliminate 3x 4K f.depth<->f.fg_depth copies (default), 0 original copies

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // Phase 4.0 — One-shot 7-stage native HDR diagnostic capture (REAL + GEN1 + GEN2).
 // Inactive (zero allocation, zero GPU commands) unless Reflex2DiagDump != 0 in HSF_Standalone.ini.
 // mode=1: F8 hotkey captures 1 group (REAL + GEN1 + GEN2) per press.
@@ -95,6 +95,7 @@ struct State {
                 SYSTEMTIME st{};
                 GetLocalTime(&st);
                 char buf[256];
+                CreateDirectoryA("D:\\HSF-0.13-Dev", nullptr);
                 CreateDirectoryA("D:\\HSF-0.13-Dev\\diag-dumps", nullptr);
                 std::snprintf(buf, sizeof(buf), "D:\\HSF-0.13-Dev\\diag-dumps\\cap_%04u%02u%02u_%02u%02u%02u",
                               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
@@ -102,7 +103,7 @@ struct State {
                 dir = buf;
             }
         }
-        if (armed && fm.valid_gameplay && !fm.generated && fm.place == 0) {
+        if (armed && fm.valid_gameplay && fm.place == 0) {
             armed = false;
             active = true;
             captured_in_group = 0;

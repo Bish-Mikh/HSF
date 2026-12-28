@@ -166,7 +166,7 @@ void build_main(uint3 id : SV_DispatchThreadID)
 constexpr const char* kCoverage = R2W_CS_RS R"hlsl(
 // mode 0: regular UI layer, 1: FG difference mask, 2: UI colour/alpha, 3: UI alpha, 4: FG difference as a see-through layer (SDR only).
 // strict (FG difference modes): only a difference that stands out is HUD (stands_out); 0 when `frame` is the copy right after the HUD draw.
-cbuffer Params : register(b0) { uint2 size; float threshold; uint radius; uint mode; uint strict; uint2 unused; };
+cbuffer Params : register(b0) { uint2 size; float threshold; uint radius; uint mode; uint strict; uint has_prev; uint unused; };
 Texture2D<float4> frame : register(t0);
 Texture2D<float4> hudless : register(t1);
 Texture2D<float4> tagged_ui : register(t2);
@@ -249,8 +249,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         }
         if (mode == 0)
             ui[id.xy] = float4(frame.Load(int3(id.xy, 0)).rgb * a, a);
-        else if (mode == 4)
-            coverage[id.xy] = a > 0 ? paired_ui(saturate(frame.Load(int3(id.xy, 0)).rgb), saturate(hudless.Load(int3(id.xy, 0)).rgb)) : 0;
+        else if (mode == 4) {
+            float4 layer = a > 0 ? paired_ui(saturate(frame.Load(int3(id.xy, 0)).rgb), saturate(hudless.Load(int3(id.xy, 0)).rgb)) : float4(0, 0, 0, 0);
+            [branch] if (layer.a < 0.01 && has_prev != 0) {
+                const float4 prev = tagged_ui.Load(int3(id.xy, 0));
+                [branch] if (prev.a > 0.01) {
+                    const float3 h = hudless.Load(int3(id.xy, 0)).rgb;
+                    if (max(h.r, max(h.g, h.b)) < 0.06) {
+                        layer = prev * (1.0 - 1.0 / 120.0);
+                    }
+                }
+            }
+            coverage[id.xy] = layer;
+        }
         else
             coverage[id.xy] = float4(0, 0, 0, a);
         if (a > 0) InterlockedAdd(g_count, 1);
@@ -528,7 +539,7 @@ void main(uint3 id : SV_DispatchThreadID)
     const int2 p = int2(id.xy);
     if (any(id.xy >= size)) return;
     [branch] if (stage == 0) {
-        shown[p] = EMPTY;
+        if ((flags & 4u) == 0u) shown[p] = EMPTY;
         if ((flags & 1u) == 0u) drawn[p] = EMPTY;
         return;
     }
@@ -536,8 +547,9 @@ void main(uint3 id : SV_DispatchThreadID)
         const float d = depth.Load(int3(p, 0));
         const bool still = mask.Load(int3(p, 0)) > 0.5;
         const bool skip_drawn = (flags & 1u) != 0u;
+        const bool skip_shown = (flags & 4u) != 0u;
         uint old;
-        if (still || colour.Load(int3(p, 0)).a > 0.001) InterlockedMin(shown[p], 0u, old);
+        if (!skip_shown && (still || colour.Load(int3(p, 0)).a > 0.001)) InterlockedMin(shown[p], 0u, old);
         if (still) {
             if (!skip_drawn) InterlockedMin(drawn[p], asuint(d), old);
             return;
@@ -545,7 +557,7 @@ void main(uint3 id : SV_DispatchThreadID)
         const float4 c = mul(clip(p + 0.5, d), m);
         float3 q;
         if (!skip_drawn && lands(c, q)) InterlockedMin(drawn[uint2(q.xy)], asuint(q.z), old);
-        if (lands(mul(c, camera(64)), q)) InterlockedMin(shown[uint2(q.xy)], asuint(q.z), old);
+        if (!skip_shown && lands(mul(c, camera(64)), q)) InterlockedMin(shown[uint2(q.xy)], asuint(q.z), old);
         return;
     }
     [branch] if (stage == 2) {
