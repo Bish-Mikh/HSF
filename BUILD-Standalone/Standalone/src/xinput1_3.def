@@ -1,0 +1,9 @@
+LIBRARY xinput1_3
+EXPORTS
+    XInputGetState=ForwardGetState @2
+    XInputSetState=ForwardSetState @3
+    XInputGetCapabilities=ForwardGetCapabilities @4
+    XInputEnable=ForwardEnable @5
+    XInputGetDSoundAudioDeviceGuids=ForwardGetDSoundAudioDeviceGuids @6
+    XInputGetBatteryInformation=ForwardGetBatteryInformation @7
+    XInputGetKeystroke=ForwardGetKeystroke @8
