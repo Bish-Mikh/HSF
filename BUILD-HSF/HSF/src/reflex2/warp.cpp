@@ -5278,7 +5278,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12CommandQueue* native
         p.bb_state = kNpsr;
     }
     // HSF's and ReShade's menus are in the picture too (drawn into the real frame before frame generation): taken out here, laid over still after the warp.
-    if (g_fg.on && g_settings.debug_view == 0) in.hudless = scrub_overlay(L, s, UINT(p.slot_index), in.hudless, kNpsr, w, h);
+    if (g_fg.on && !p.generated && g_settings.debug_view == 0) in.hudless = scrub_overlay(L, s, UINT(p.slot_index), in.hudless, kNpsr, w, h);
     in.ui = p.hud_used ? f.ui.Get() : nullptr;
     in.depth = p.active_depth ? p.active_depth : f.depth.Get();
     in.mask = p.masked ? f.mask.Get() : nullptr;

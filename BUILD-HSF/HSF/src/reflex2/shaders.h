@@ -963,7 +963,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         const int3 p = int3(id.xy, 0);
         const float4 s = shown.Load(p);
         const float3 d = abs(s.rgb - clean.Load(p).rgb);
-        const bool on = max(d.r, max(d.g, d.b)) > 0.0;
+        const bool on = max(d.r, max(d.g, d.b)) > 0.002;
         layer[id.xy] = float4(s.rgb, on ? 1.0 : 0.0);
         if (on) {
             uint unused;
