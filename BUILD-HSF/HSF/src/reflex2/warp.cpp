@@ -75,7 +75,7 @@ constexpr UINT kOverlaySetSize = 16;
 // One set per slot for kScrub: 0 t0 picture after the effects, 1 t1 overlay layer, 2 t2 picture being warped, 4 u0 the result.
 constexpr UINT kScrubBase = kOverlayBase + 2 * kOverlaySetSize;
 constexpr UINT kScrubSetSize = 8;
-constexpr UINT kHeapSize = kScrubBase + kSlots * kScrubSetSize;
+constexpr UINT kHeapSize = kScrubBase + 2 * kSlots * kScrubSetSize;
 constexpr UINT kRtvs = 3 * kSlots;        // one per slot, then two more per slot: the pictures frame generation made (record_compose)
 constexpr int kLatewarpFeature = 15;      // NVSDK_NGX_Feature_Reserved15
 constexpr DXGI_FORMAT kWarpFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // Latewarp output and UI layer
@@ -1169,6 +1169,7 @@ struct Frame {
     ComPtr<ID3D12Resource> shown_map, drawn_map, out_ref, out_p8, carry_diff_buf, carry_diff_rb, carry_diff_zero;  // kCarry's + Phase 5.1
     ComPtr<ID3D12Resource> carry2_hmask, carry2_vmask, carry2_depth_ref, carry2_stats_buf, carry2_stats_rb, carry2_stats_zero;  // Phase 5.4 Batch 2
     ComPtr<ID3D12Resource> gen;                // warp in the game's frames: what Latewarp moves of a picture frame generation made
+    ComPtr<ID3D12Resource> frame_scrub;        // the finished frame with the overlays taken out, for kForeign
     ComPtr<ID3D12Resource> scrub;              // the picture Latewarp moves with the overlays taken out (kScrub)
     // Only coverage can carry over to interpolated pictures. Keep an adjacent
     // difference mask until the GPU has validated the new one, never old UI colours.
@@ -2896,9 +2897,11 @@ void paste_overlay(ID3D12GraphicsCommandList* L, Slot& s, uint32_t w, uint32_t h
 
 // Before the warp: the picture it moves without the overlays ReShade drew into the real frame (kScrub). Returns the picture to warp: `picture` itself when
 // there is no fresh layer or no overlay showed lately. `state`: the picture's state, also its state afterwards.
-ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_index, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, uint32_t w, uint32_t h) {
+ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_index, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, uint32_t w, uint32_t h,
+                              bool finished_frame = false) {
     Frame& f = g_frame;
-    if (!g_dev.pso_scrub || !f.scrub || !picture) return picture;
+    ID3D12Resource* const out = finished_frame ? f.frame_scrub.Get() : f.scrub.Get();
+    if (!g_dev.pso_scrub || !out || !picture) return picture;
     std::lock_guard<std::mutex> lock(g_ov.mutex);
     if (g_ov.ready < 0 || g_ov.w != w || g_ov.h != h || ms_since(g_ov.built_qpc) > kOverlayFreshMs || !g_ov.counts) return picture;
     // Both layers' last counts (the newest may still be on the GPU): no overlay in either, nothing to take out.
@@ -2908,14 +2911,14 @@ ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_i
     const int j = g_ov.ready;
     s.held[7] = g_ov.layer[j];
     s.held[9] = g_ov.clean;
-    const UINT base = kScrubBase + slot_index * kScrubSetSize;
+    const UINT base = kScrubBase + (slot_index * 2 + (finished_frame ? 1 : 0)) * kScrubSetSize;
     write_srv(base + 0, g_ov.clean.Get(), typed_format(g_ov.format));
     write_srv(base + 1, g_ov.layer[j].Get(), kWarpFormat);
     const D3D12_RESOURCE_DESC pd = picture->GetDesc();
     write_srv(base + 2, picture, typed_format(pd.Format));
-    write_uav(base + 4, f.scrub.Get(), kWarpFormat);
+    write_uav(base + 4, out, kWarpFormat);
     if (state != kNpsr && state != kAllSrv) barrier(L, picture, state, kNpsr);
-    barrier(L, f.scrub.Get(), kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    barrier(L, out, kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     ID3D12DescriptorHeap* heaps[] = {g_dev.heap.Get()};
     L->SetDescriptorHeaps(1, heaps);
     L->SetComputeRootSignature(g_dev.cs_rs.Get());
@@ -2925,10 +2928,10 @@ ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_i
     L->SetComputeRootDescriptorTable(2, gpu_at(base + 4));
     L->SetPipelineState(g_dev.pso_scrub.Get());
     L->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
-    barrier(L, f.scrub.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
+    barrier(L, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
     if (state != kNpsr && state != kAllSrv) barrier(L, picture, kNpsr, state);
     ++g_ov.scrubs;
-    return f.scrub.Get();
+    return out;
 }
 
 // Textures that depend on the back buffer size and format (present thread).
@@ -2970,7 +2973,7 @@ bool ensure_fg_snapshots() {
 // The textures of the warp in the game's frames.
 bool ensure_inband_textures() {
     Frame& f = g_frame;
-    if (f.ui && f.out && f.mask && f.depth && f.gen && f.scrub) return true;
+    if (f.ui && f.out && f.mask && f.depth && f.gen && f.scrub && f.frame_scrub) return true;
     const auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const auto rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     f.ui = make_texture(f.w, f.h, kWarpFormat, uav | rt, kAllSrv, L"HSF Reflex 2 UI layer");
@@ -2981,7 +2984,8 @@ bool ensure_inband_textures() {
     f.mask = make_texture(f.w, f.h, kMaskFormat, uav, kAllSrv, L"HSF Reflex 2 weapon mask");
     f.depth = make_texture(f.w, f.h, kWarpDepthFormat, uav, kNpsr, L"HSF Reflex 2 depth");
     f.scrub = make_texture(f.w, f.h, kWarpFormat, uav, kNpsr, L"HSF Reflex 2 picture without the overlays");
-    return f.ui && f.out && f.mask && f.depth && f.gen && f.scrub;
+    f.frame_scrub = make_texture(f.w, f.h, kWarpFormat, uav, kNpsr, L"HSF Reflex 2 finished frame without the overlays");
+    return f.ui && f.out && f.mask && f.depth && f.gen && f.scrub && f.frame_scrub;
 }
 
 // Records a copy of subresource 0 of `src` (in `state`) into `dst`, restoring both states.
@@ -4197,10 +4201,12 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         if (!f.foreign_out || f.foreign_out->GetDesc().Format != typed_format(f.format))
             f.foreign_out = make_texture(f.w, f.h, typed_format(f.format), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kNpsr, L"HSF Reflex 2 HUD-less picture (rebuilt)");
         if (f.foreign_out) {
+            ID3D12Resource* const finished = g_fg.on && g_settings.debug_view == 0 ? scrub_overlay(L, s, UINT(p.slot_index), bb_src, kNpsr, p.w, p.h, true) : bb_src;
+            const DXGI_FORMAT finished_view = finished == bb_src ? typed_format(f.format) : kWarpFormat;
             const DXGI_FORMAT pic = p.foreign_before.res->GetDesc().Format;
             write_srv(base + kForeignSrv + 0, p.foreign_before.res.Get(), pic);
             write_srv(base + kForeignSrv + 1, p.foreign_after.res.Get(), pic);
-            write_srv(base + kForeignSrv + 2, bb_src, typed_format(f.format));
+            write_srv(base + kForeignSrv + 2, finished, finished_view);
             write_uav(base + kForeignUav + 0, f.foreign_out.Get(), typed_format(f.format));
             write_uav_raw(base + kForeignUav + 1, g_dev.foreign_bins.Get(), 3 * 256 * 8);
             ID3D12DescriptorHeap* fh[] = {g_dev.heap.Get()};

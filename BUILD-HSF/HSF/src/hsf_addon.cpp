@@ -3384,7 +3384,7 @@ void NoteStreamlineWithoutDlssg() {
   if (g_no_dlssg_seen || g_drive_left || !D3d12Run()) return;
   if (hsf::slgame::DlssgMissingAsks() < DLSSG_MISSING_ASKS || hsf::slgame::GetStats().have_options) return;
   g_no_dlssg_seen = true;
-  Log("route: the game's own Streamline runs without DLSS-G (it answers that DLSS-G is not loaded, and this PC can run it). The menu suggests ADVANCED > GAME'S STREAMLINE > USE HSF'S STREAMLINE");
+  Log("route: the game's own Streamline runs without DLSS-G (it answers that DLSS-G is not loaded, and this PC can run it). The menu suggests ADVANCED > USE HSF'S STREAMLINE");
 }
 #endif
 
@@ -7032,7 +7032,7 @@ MenuView ReadMenuViewOfRoute() {
     if (v.generating) v.out_fps = v.base_fps * static_cast<float>(s.presented);
     if (g_drive_left) v.waiting = "This game never starts its own Streamline. HSF will bring its own: restart the game once.";
     else if (g_use_own_changed) v.waiting = "USE HSF'S STREAMLINE changed: restart the game.";
-    else if (g_no_dlssg_seen) v.problem = "This game's own Streamline has no DLSS-G. Try ADVANCED > GAME'S STREAMLINE > USE HSF'S STREAMLINE, then restart the game.";
+    else if (g_no_dlssg_seen) v.problem = "This game's own Streamline has no DLSS-G. Try ADVANCED > USE HSF'S STREAMLINE, then restart the game.";
     else if (s.old_streamline) v.waiting = "This game's Streamline is too old for HSF (1.x). Use the game's own frame generation.";
     else if (!s.have_options) v.waiting = "The game's DLSS-G is not found yet. Turn on DLSS upscaling (any mode) or the game's own frame generation. If it never comes, try ADVANCED > USE HSF'S STREAMLINE.";
     else if (s.plugin_loaded == 0) v.problem = "DLSS-G's plugin did not load (see HSF.log).";
@@ -7274,7 +7274,7 @@ void ReadFinderD3d12(Finder& f) {
   if (g_sl_drive) {
     const hsf::slgame::Stats s = hsf::slgame::GetStats();
     if (s.old_streamline) AddStep(f, "GAME'S STREAMLINE", StepState::failed, "version 1.x, which HSF leaves alone. Use the game's own frame generation");
-    else if (g_no_dlssg_seen) AddStep(f, "GAME'S STREAMLINE", StepState::failed, "found, but the game runs it without DLSS-G. Try ADVANCED > GAME'S STREAMLINE > USE HSF'S STREAMLINE, then restart the game");
+    else if (g_no_dlssg_seen) AddStep(f, "GAME'S STREAMLINE", StepState::failed, "found, but the game runs it without DLSS-G. Try ADVANCED > USE HSF'S STREAMLINE, then restart the game");
     else if (s.interposer_found) AddStep(f, "GAME'S STREAMLINE", StepState::ok, "found");
     else if (g_drive_left) AddStep(f, "GAME'S STREAMLINE", StepState::failed, "this game never starts its own. HSF brings its own from the next start: restart the game once");
     else if (s.only_hsf_streamline) AddStep(f, "GAME'S STREAMLINE", StepState::failed, "only HSF's own is loaded; the game never started its own");
@@ -8505,7 +8505,7 @@ bool OverlayChoice(const char* id);
 // (NoteStreamlineWithoutDlssg says when to try it). ON: SlBringIn=2 and InGameDlssg gone, and SlNgxPath for a game that runs DLSS through NGX, from the
 // next launch. OFF takes it back: InGameDlssg=2 and SlBringIn gone. Shown on the game-Streamline route, and on HSF's own route only where this switch put
 // the game (SlUseOwn=1); a route set by hand (SlBringIn=1, or 0) is left alone.
-void DrawUseOwnStreamline() {
+void DrawUseOwnStreamline(const MenuView& now) {
   namespace ui = hsf::ui;
   namespace c = hsf::ui::colour;
   static bool s_read = false, s_on = false;
@@ -8513,8 +8513,6 @@ void DrawUseOwnStreamline() {
     s_on = GetPrivateProfileIntW(L"HSF", L"SlUseOwn", 0, g_ini_path) != 0;
     s_read = true;
   }
-  if (g_sl_bring && !s_on && !g_use_own_changed) return;
-  if (ReadRoute(L"SlBringIn") == Route::off || ReadRoute(L"SlBringIn") == Route::on) return;  // set by hand
   static const char* const TIP =
       "Games with their own Streamline that never bring DLSS-G (the menu says\n"
       "\"not found\" however long you play, with DLSS on). Some games load\n"
@@ -8525,6 +8523,16 @@ void DrawUseOwnStreamline() {
       "OFF: HSF uses the game's own Streamline (the normal way).\n\n"
       "Applies after a game restart.";
   if (ui::SettingLabel("USE HSF'S STREAMLINE")) ImGui::SetTooltip("%s", TIP);
+  static const bool s_by_hand = ReadRoute(L"SlBringIn") == Route::off || ReadRoute(L"SlBringIn") == Route::on;
+  const bool already = g_sl_bring && !s_on && !g_use_own_changed;
+  if (s_by_hand || already || g_bring_failed || !(now.drive || now.bring)) {
+    static const char* const NAMES[] = {"ON", "OFF"};
+    int box = now.bring && !g_bring_failed ? 0 : 1;
+    ui::Choice("##useown", NAMES, 2, &box, 3u);
+    if (g_bring_failed) ui::RightNote("> FAILED IN THIS GAME", c::AMBER);
+    else ui::RightNote(s_by_hand ? "> SET BY HAND IN HSF.INI" : already ? "> ALREADY IN USE" : "> NOT IN THIS GAME", c::DIM);
+    return;
+  }
   if (ui::Toggle("##useown", &s_on, TIP)) {
     g_use_own_changed = !g_use_own_changed;
     if (s_on) {
@@ -8542,7 +8550,7 @@ void DrawUseOwnStreamline() {
   }
   static const bool s_failed_before = GetPrivateProfileIntW(L"HSF", L"SlOwnFailed", 0, g_ini_path) != 0;
   if (g_use_own_changed) ui::RightNote("> RESTART THE GAME", c::AMBER);
-  else if (g_bring_failed || (!s_on && s_failed_before)) ui::RightNote("> FAILED IN THIS GAME", c::AMBER);
+  else if (!s_on && s_failed_before) ui::RightNote("> FAILED IN THIS GAME", c::AMBER);
   else if (!s_on && g_no_dlssg_seen) ui::RightNote("> TRY THIS: GAME HAS NO DLSS-G", ui::Pulsing(c::AMBER));
 }
 #endif
@@ -8778,8 +8786,7 @@ bool DrawReflex2() {
   namespace ui = hsf::ui;
   namespace c = hsf::ui::colour;
   constexpr const char* WHAT = "NVIDIA Reflex 2 (Frame Warp): each picture is turned to your newest mouse or controller input right before it is shown, so the game answers faster.\n"
-                               "With it on, every generated picture is warped too. HSF adds it, not the game.\n"
-                               "Beta: ReLimiter is not supported with it yet.";
+                               "With it on, every generated picture is warped too. HSF adds it, not the game.";
   bool changed = false;
   ImGui::SameLine(0.f, ImGui::GetFontSize() * 0.9f);
 #ifdef HSF_SL_GAME
@@ -8794,15 +8801,10 @@ bool DrawReflex2() {
   }
   const bool hovered = ImGui::IsItemHovered();
   if (g_reflex2_beta_note && ui::AlertBox("##reflex2beta", "REFLEX 2 IS A WORK-IN-PROGRESS BETA FEATURE",
-                                          "ROUGH EDGES: THE HUD CAN MOVE WITH THE PICTURE // RELIMITER NOT SUPPORTED YET", "OK", c::AMBER)) {
+                                          "ROUGH EDGES: THE HUD CAN MOVE WITH THE PICTURE", "OK", c::AMBER)) {
     g_reflex2_beta_note = false;
     Log("menu: the player pressed OK on the Reflex 2 beta note");
   }
-  // ReLimiter next to Reflex 2: not supported yet. In AC Shadows (2026-12-21) its cap with 4x frame generation and Reflex 2 sank the game's own frames
-  // to about 6 a second; without ReLimiter it ran fine. Said under the row while both are on, as the beta note shows only once.
-  static const bool relimiter = GetModuleHandleW(L"relimiter.addon64") != nullptr || GetModuleHandleW(L"relimiter.addon") != nullptr ||
-                                GetModuleHandleW(L"relimiter.addon32") != nullptr;
-  if (relimiter && g_reflex2) ui::SmallWrapped("RELIMITER IS NOT SUPPORTED WITH REFLEX 2 YET // EXPECT LOW FPS", c::AMBER);
 
   if (warp.state == State::NOT_HERE) {
     if (hovered) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a Direct3D 12 game.", WHAT);
@@ -8862,7 +8864,7 @@ void DrawPanel(effect_runtime* runtime) {
   // HSF's hook is in), so this is advice on every such game until the player presses OK, which HSF.ini keeps for this game.
   // Not with REFLEX 2 on: the game's own frame generation makes it hand over its picture without the HUD, which keeps the HUD still.
   if (now.drive && !g_game_fg_ok && !g_reflex2) {
-    if (ui::AlertBox("##gamefgok", "THIS GAME HAS ITS OWN FRAME GENERATION", "TURN IT OFF IN THE GAME'S SETTINGS TO USE HSF", "OK")) {
+    if (ui::AlertBox("##gamefgok", "THIS GAME HAS ITS OWN FRAME GENERATION", "TURN ON ITS DLSS FG, TURN OFF ITS FPS LIMIT. HSF SETS THE MULTIPLIER", "OK")) {
       g_game_fg_ok = true;
       WritePrivateProfileStringW(L"HSF", L"GameFgWarningOk", L"1", g_ini_path);
       Log("menu: the player pressed OK on the game's own frame generation warning (GameFgWarningOk=1)");
@@ -8931,7 +8933,7 @@ void DrawPanel(effect_runtime* runtime) {
         g_seen.back_format == format::r16g16b16a16_typeless ||
         hsf::fp16swap::Active();
     const bool recommend_apex_fp16 = game_is_fp16 && g_seen.api == device_api::d3d12 && engine.pick != 2;
-    if (recommend_apex_fp16) ui::SignSpace();
+    if (recommend_apex_fp16) ui::GroupSpace();
     ui::RowLabel("FG ENGINE", c::GREEN);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", FgEngineReport(engine, xmx).c_str());
     {
@@ -9010,6 +9012,7 @@ void DrawPanel(effect_runtime* runtime) {
   }
 
   // ---- Multiplier: only what DLSS-G says this machine can do, once it has said.
+  ui::GroupSpace();
   ui::RowLabel("MULTIPLIER", c::RED);
   const bool helper_dynamic_available =
       (g_seen.api == device_api::d3d11 || g_seen.api == device_api::d3d9 || g_seen.api == device_api::vulkan) &&
@@ -9107,6 +9110,7 @@ void DrawPanel(effect_runtime* runtime) {
 #endif
 
   // ---- Motion: the game's own data when it sends it, else optical flow. D3D11 games always use flow (and depth when found).
+  ui::GroupSpace();
   ui::RowLabel("MOTION", c::BLUE);
 #ifdef HSF_SL_GAME
   if (now.d3d12 || g_dlss_seen || luma || DlssWithoutEffects(g_seen.api)) {  // the last: AUTO SWITCH off must have its button, to turn it on again
@@ -9265,6 +9269,7 @@ void DrawPanel(effect_runtime* runtime) {
 
   // ---- Reflex. The game's own Streamline runs the game's Reflex: HSF only adds boost there. Reflex 2 (NVIDIA's Frame Warp) is a switch of its own, so it goes
   // with or without boost.
+  ui::GroupSpace();
   ui::RowLabel("REFLEX", c::PURPLE);
   static const char* const REFLEX[] = {"OFF", "ON", "ON+BOOST"};
   int reflex = now.drive ? (g_reflex_boost ? 2 : 1) : !g_reflex_sleep ? 0 : g_reflex_boost ? 2 : 1;
@@ -9417,6 +9422,7 @@ void DrawPanel(effect_runtime* runtime) {
   }
 
   // ---- The overlay on screen: off, mini, simple or advanced.
+  ui::GroupSpace();
   ui::RowLabel("OVERLAY", c::AMBER);
   if (OverlayChoice("##overlay")) changed = true;
   if (g_osd_key != 0) {
@@ -9470,6 +9476,9 @@ void DrawPanel(effect_runtime* runtime) {
       if (ui::Toggle("##overlays", &g_keep_overlays_out)) changed = true;
       ui::RightNote(now.d3d12 ? "> NOT USED IN THIS GAME (D3D11, DX9, VULKAN)" : "RTSS / STEAM / DISCORD", c::FAINT);
     }
+#ifdef HSF_SL_GAME
+    if (now.d3d12) DrawUseOwnStreamline(now);
+#endif
     ui::SettingLabel("GPU RESERVE");
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("Steps in only when frame generation starves the game:\nthe graphics card is full AND the game's own frames stutter.\n\n"
@@ -9677,13 +9686,11 @@ void DrawPanel(effect_runtime* runtime) {
       StartupToggle("SL MANUAL HOOKING", L"SlManualHooking", 0);
       StartupToggle("SL EARLY LOAD", L"SlEarlyLoad", 1);
       StartupToggle("NGX INPUT", L"NgxInput", 1);
-      DrawUseOwnStreamline();  // only where that switch brought HSF's Streamline in
     }
     if (now.drive && !now.bring) {
       ui::Rule();
       ui::Caps("GAME'S STREAMLINE // APPLIES AFTER A GAME RESTART", c::DIM, 0.8f);
       StartupToggle("NGX INPUT", L"NgxInput", 1);
-      DrawUseOwnStreamline();
     }
 #endif
     ui::Rule();
