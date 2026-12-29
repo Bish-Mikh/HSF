@@ -55,6 +55,7 @@ void CaptureWithHud(void* native_d3d12_list, uint64_t texture, uint32_t d3d12_st
 // Apex ANR FG route (no Streamline): mark the game frame being shown on PacerThread (0 after present),
 // and feed depth / motion / HUD-less / UI tags directly from sl_bring::FeedFrame while the command list is open.
 void SetApexShownFrame(uint64_t frame_id);
+void SetOverlayOpen(bool open);
 void NoteApexTags(void* native_d3d12_list, uint32_t frame_id,
                   void* depth, uint32_t depth_state,
                   void* motion, uint32_t motion_state,

@@ -6092,6 +6092,7 @@ ULONGLONG g_menu_closed_at = 0;
 
 bool OnMenuToggled(effect_runtime*, bool open, input_source) {
   g_menu_open = open;
+  hsf::reflex2::SetOverlayOpen(open);
   if (!open) g_menu_closed_at = GetTickCount64();
   return false;
 }

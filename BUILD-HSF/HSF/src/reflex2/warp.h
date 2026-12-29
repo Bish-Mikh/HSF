@@ -159,4 +159,5 @@ private:
 extern Warp g_warp;
 
 void ClearTurnLatencyOverlay();
+void SetOverlayOpen(bool open);
 }  // namespace hsf::reflex2

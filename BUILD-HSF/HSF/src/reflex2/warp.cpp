@@ -71,9 +71,10 @@ constexpr UINT kDepthBase = kSlots * kSlotDescriptors;
 constexpr UINT kOverlayBase = kDepthBase + kDepthSets * kDepthSetSize;
 // Two sets for the overlay layer (Warp::overlay_after), one per layer: 0..3 kOverlay's SRVs (t0 picture after the effects, t1 with the overlays), 4..7 its UAVs
 // (u0 layer, u1 count), 8..12 the paste's graphics table (t0 layer, t3 count), 13..15 unused (SRVs).
+constexpr int kOverlayRing = 3;
 constexpr UINT kOverlaySetSize = 16;
 // One set per slot for kScrub: 0 t0 picture after the effects, 1 t1 overlay layer, 2 t2 picture being warped, 4 u0 the result.
-constexpr UINT kScrubBase = kOverlayBase + 2 * kOverlaySetSize;
+constexpr UINT kScrubBase = kOverlayBase + kOverlayRing * kOverlaySetSize;
 constexpr UINT kScrubSetSize = 8;
 constexpr UINT kHeapSize = kScrubBase + 2 * kSlots * kScrubSetSize;
 constexpr UINT kRtvs = 3 * kSlots;        // one per slot, then two more per slot: the pictures frame generation made (record_compose)
@@ -1468,6 +1469,7 @@ struct FgState {
     CamParams prev, current;
     camera::FrameCam direct_camera;  // pinned for the remaining presents of this Reflex group
     bool prev_ok = false, current_ok = false;
+    int camera_miss_streak = 0;
     uint64_t made = 0, own = 0, unknown = 0, unmatched = 0, composed = 0, see_through = 0, sizes[8] = {};
     uint64_t named = 0;  // pictures whose frame Streamline itself told
     uint64_t recovered = 0, untimed = 0, paired_depth = 0, protected_pictures = 0, carried = 0, filled = 0;
@@ -2744,7 +2746,7 @@ constexpr double kOverlayFreshMs = 100.0;   // a layer older than this belongs t
 // Made and filled on the game's present thread; read by the warp on the thread that presents DLSS-G's pictures. All under `mutex`.
 struct Overlay {
     std::mutex mutex;
-    ComPtr<ID3D12Resource> clean, shown, layer[2], count[2], readback;
+    ComPtr<ID3D12Resource> clean[kOverlayRing], shown, layer[kOverlayRing], count[kOverlayRing], readback;
     uint32_t w = 0, h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     bool clean_ok = false;  // this frame's copy after the effects is recorded
@@ -2802,9 +2804,9 @@ void drop_overlay_locked() {
     wait_fence(g_ov.fence.Get(), g_ov.event, g_ov.value, 2000);
     if (g_ov.readback && g_ov.counts) g_ov.readback->Unmap(0, nullptr);
     g_ov.counts = nullptr;
-    bury(std::move(g_ov.clean));
     bury(std::move(g_ov.shown));
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kOverlayRing; ++i) {
+        bury(std::move(g_ov.clean[i]));
         bury(std::move(g_ov.layer[i]));
         bury(std::move(g_ov.count[i]));
     }
@@ -2828,26 +2830,28 @@ void drop_overlay() {
 }
 
 bool ensure_overlay_locked(uint32_t w, uint32_t h, DXGI_FORMAT format) {
-    if (g_ov.clean && g_ov.w == w && g_ov.h == h && g_ov.format == format) return true;
+    if (g_ov.clean[0] && g_ov.w == w && g_ov.h == h && g_ov.format == format) return true;
     drop_overlay_locked();
     const DXGI_FORMAT typed = typed_format(format);
-    g_ov.clean = make_texture(w, h, typed, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"HSF Reflex 2 picture after the effects");
     g_ov.shown = make_texture(w, h, typed, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"HSF Reflex 2 picture with the overlays");
-    for (int i = 0; i < 2; ++i) {
+    bool ok = g_ov.shown != nullptr;
+    for (int i = 0; i < kOverlayRing; ++i) {
+        g_ov.clean[i] = make_texture(w, h, typed, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"HSF Reflex 2 picture after the effects");
         g_ov.layer[i] = make_texture(w, h, kWarpFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kAllSrv, L"HSF Reflex 2 overlay layer");
         g_ov.count[i] = make_buffer(16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kAllSrv, L"HSF Reflex 2 overlay size");
+        ok = ok && g_ov.clean[i] && g_ov.layer[i] && g_ov.count[i];
     }
-    g_ov.readback = make_buffer(32, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, L"HSF Reflex 2 overlay size readback");
-    if (!g_ov.clean || !g_ov.shown || !g_ov.layer[0] || !g_ov.layer[1] || !g_ov.count[0] || !g_ov.count[1] || !g_ov.readback) {
+    g_ov.readback = make_buffer(kOverlayRing * 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, L"HSF Reflex 2 overlay size readback");
+    if (!ok || !g_ov.readback) {
         drop_overlay_locked();
         return false;
     }
     void* mapped = nullptr;
-    const D3D12_RANGE all{0, 32};
+    const D3D12_RANGE all{0, kOverlayRing * 16};
     if (SUCCEEDED(g_ov.readback->Map(0, &all, &mapped))) g_ov.counts = static_cast<const uint32_t*>(mapped);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kOverlayRing; ++i) {
         const UINT base = kOverlayBase + UINT(i) * kOverlaySetSize;
-        write_srv(base + 0, g_ov.clean.Get(), typed);
+        write_srv(base + 0, g_ov.clean[i].Get(), typed);
         write_srv(base + 1, g_ov.shown.Get(), typed);
         write_uav(base + 4, g_ov.layer[i].Get(), kWarpFormat);
         write_uav_raw(base + 5, g_ov.count[i].Get(), 16);
@@ -2904,15 +2908,16 @@ ID3D12Resource* scrub_overlay(ID3D12GraphicsCommandList* L, Slot& s, UINT slot_i
     if (!g_dev.pso_scrub || !out || !picture) return picture;
     std::lock_guard<std::mutex> lock(g_ov.mutex);
     if (g_ov.ready < 0 || g_ov.w != w || g_ov.h != h || ms_since(g_ov.built_qpc) > kOverlayFreshMs || !g_ov.counts) return picture;
-    // Both layers' last counts (the newest may still be on the GPU): no overlay in either, nothing to take out.
+    // Recent layers' counts (the newest may still be on the GPU): no overlay in either, nothing to take out.
     const uint32_t most = uint32_t(double(w) * double(h) * kOverlayMostShare);
-    const uint32_t a = g_ov.counts[0], b = g_ov.counts[4];
-    if ((a == 0 && b == 0) || a > most || b > most) return picture;
     const int j = g_ov.ready;
+    const int prev_j = (j + kOverlayRing - 1) % kOverlayRing;
+    const uint32_t a = g_ov.counts[j * 4], b = g_ov.counts[prev_j * 4];
+    if ((a == 0 && b == 0) || a > most || b > most) return picture;
     s.held[7] = g_ov.layer[j];
-    s.held[9] = g_ov.clean;
+    s.held[9] = g_ov.clean[j];
     const UINT base = kScrubBase + (slot_index * 2 + (finished_frame ? 1 : 0)) * kScrubSetSize;
-    write_srv(base + 0, g_ov.clean.Get(), typed_format(g_ov.format));
+    write_srv(base + 0, g_ov.clean[j].Get(), typed_format(g_ov.format));
     write_srv(base + 1, g_ov.layer[j].Get(), kWarpFormat);
     const D3D12_RESOURCE_DESC pd = picture->GetDesc();
     write_srv(base + 2, picture, typed_format(pd.Format));
@@ -3065,10 +3070,21 @@ bool is_foreground() {
     return pid == GetCurrentProcessId();
 }
 
+std::atomic<bool> g_reshade_overlay_open{false};
+std::atomic<int64_t> g_cursor_move_qpc{0};
+
 bool cursor_visible() {
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
-    return GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor != nullptr;
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || ci.hCursor == nullptr) return false;
+    static LONG s_last_x = LONG_MIN, s_last_y = LONG_MIN;
+    if (ci.ptScreenPos.x != s_last_x || ci.ptScreenPos.y != s_last_y) {
+        if (s_last_x != LONG_MIN) g_cursor_move_qpc.store(qpc_now(), std::memory_order_relaxed);
+        s_last_x = ci.ptScreenPos.x;
+        s_last_y = ci.ptScreenPos.y;
+    }
+    const int64_t moved = g_cursor_move_qpc.load(std::memory_order_relaxed);
+    return moved != 0 && ms_since(moved) < 1000.0;
 }
 
 // The mouse moves but the game's camera does not turn with it (a menu that draws the game's own cursor).
@@ -3077,7 +3093,8 @@ bool camera_ignores_mouse() { return g_settings.skip_when_camera_still && !flowc
 const char* skip_reason(bool foreground) {
     if (g_settings.test_yaw != 0.0f) return nullptr;  // a test: warped whatever is on screen
     if (!foreground) return "paused: the game is not the foreground window";
-    if (g_settings.skip_when_cursor && cursor_visible()) return "paused: mouse cursor visible (menu or ReShade overlay)";
+    if (!g_reshade_overlay_open.load(std::memory_order_relaxed) && g_settings.skip_when_cursor && cursor_visible())
+        return "paused: mouse cursor visible (menu or ReShade overlay)";
     if (camera_ignores_mouse()) return "paused: no player input turns the camera (menu or cutscene)";
     if (flowcam::Learning()) return "paused: HSF is measuring how the mouse turns the camera (turn the camera in game for a moment; once per game)";
     return nullptr;
@@ -4639,6 +4656,20 @@ void fg_camera(const Prep& p, CamParams& c) {
     if (!g_fg.current_ok || (!g_fg.current.base.ok && c.base.ok)) {
         g_fg.current = c;
         g_fg.current_ok = true;
+        if (c.base.ok) {
+            g_fg.camera_miss_streak = 0;
+        } else if (g_fg.prev_ok && g_fg.prev.base.ok && g_fg.camera_miss_streak == 0) {
+            const int64_t dt = (c.ref_qpc > g_fg.prev.base.t) ? (c.ref_qpc - g_fg.prev.base.t) : (qpc_freq() / 60);
+            if (dt > 0 && dt <= qpc_freq() / 12) {
+                g_fg.current.base = g_fg.prev.base;
+                g_fg.current.base.t = g_fg.prev.base.t + dt;
+                g_fg.current.vfov = g_fg.prev.vfov;
+                g_fg.current.pitch0 = g_fg.prev.pitch0;
+                g_fg.camera_miss_streak = 1;
+            }
+        } else {
+            ++g_fg.camera_miss_streak;
+        }
         // Capture can pause while the game continues reporting cameras. Recover
         // only the immediately preceding token, never the latest unrelated pose.
         if ((!g_fg.prev_ok || !g_fg.prev.base.ok) && !c.direct && c.base.ok && p.cam_match == 2 &&
@@ -4678,9 +4709,10 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target, Miss& wh
         why = m;
         return false;
     };
-    target.follow = g_settings.follow_game_camera && c.base.ok;
+    const CamParams& pic = (!c.base.ok && g_fg.current_ok && g_fg.current.base.ok && g_fg.camera_miss_streak == 1) ? g_fg.current : c;
+    target.follow = g_settings.follow_game_camera && pic.base.ok;
     target.move = target.follow && movement_warped() && p.depth_source != DepthSource::none &&
-                  !(p.fg_depth_cached && p.depth_match != 2) && c.base.pos_ok && c.base.scale > 0.0f;
+                  !(p.fg_depth_cached && p.depth_match != 2) && pic.base.pos_ok && pic.base.scale > 0.0f;
     if (!g_fg.on) return true;
     const auto& cadence = g_fg.cadence;
     if (!p.by_index) return miss(Miss::no_marker);
@@ -4689,11 +4721,11 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target, Miss& wh
     if (cadence.place > cadence.size) return miss(Miss::extra_picture);
     if (!g_fg.prev_ok) return miss(Miss::no_previous);
     if (!g_fg.current_ok) return miss(Miss::no_current);
-    if (c.missing_subject_depth) return miss(Miss::character_depth);
+    if (pic.missing_subject_depth) return miss(Miss::character_depth);
     const auto& a = g_fg.prev;
     const auto& b = g_fg.current;
-    if (g_settings.follow_game_camera && (!a.base.ok || !b.base.ok || !c.base.ok) &&
-        (a.base.ok || b.base.ok || c.direct || p.cam.has_index))
+    if (g_settings.follow_game_camera && (!a.base.ok || !b.base.ok || !pic.base.ok) &&
+        (a.base.ok || b.base.ok || pic.direct || p.cam.has_index))
         return miss(!a.base.ok ? Miss::camera_previous : !b.base.ok ? Miss::camera_current : Miss::camera_picture);
     if (a.base.ok && b.base.ok && (!camera::continuous(a.base, b.base, b.orbit) ||
         std::fabs(a.vfov - b.vfov) > 0.2f)) return miss(Miss::cut);
@@ -4705,14 +4737,14 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target, Miss& wh
     target.lead = std::min(span / cadence.size, qpc_freq() / 60);
     if (target.lead <= 0) return miss(Miss::time_zero);
     // The real frame of this group, when its mouse reference was read at its own camera's input time (Reflex2Warp v0.7.4, MIT).
-    const auto& real = p.generated ? b : c;
-    if (target.follow && !c.direct && real.base.ok && real.ref_qpc && real.ref_qpc == real.base.t) {
+    const auto& real = p.generated ? b : pic;
+    if (target.follow && !pic.direct && real.base.ok && real.ref_qpc && real.ref_qpc == real.base.t) {
         target.real.x = real.ref_x;
         target.real.y = real.ref_y;
         target.real.qpc = real.ref_qpc;
         target.real.start = real.ref_start ? real.ref_start : real.ref_qpc;
         if (p.generated) {
-            const camera::Shift d = camera::step_between(c.base, b.base);
+            const camera::Shift d = camera::step_between(pic.base, b.base);
             if (!d.ok) target.real.qpc = 0;
             target.real.yaw = d.yaw;
             target.real.pitch = d.pitch;
@@ -5726,7 +5758,7 @@ void Warp::overlay_before(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer
     t_own_commands = true;
     ID3D12GraphicsCommandList* const list = begin_overlay_list();
     if (list) {
-        record_copy(list, back_buffer, D3D12_RESOURCE_STATES(state), g_ov.clean.Get());
+        record_copy(list, back_buffer, D3D12_RESOURCE_STATES(state), g_ov.clean[g_ov.next].Get());
         submit_overlay_list(queue);
     }
     t_own_commands = false;
@@ -5748,7 +5780,7 @@ void Warp::overlay_after(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer,
     }
     record_copy(list, back_buffer, D3D12_RESOURCE_STATES(state), g_ov.shown.Get());
     const int j = g_ov.next;
-    g_ov.next ^= 1;
+    g_ov.next = (j + 1) % kOverlayRing;
     ID3D12Resource* const count = g_ov.count[j].Get();
     ID3D12Resource* const layer = g_ov.layer[j].Get();
     barrier(list, count, kAllSrv, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -5778,8 +5810,8 @@ void Warp::overlay_after(ID3D12CommandQueue* queue, ID3D12Resource* back_buffer,
     ++g_ov.builds;
     if (!g_ov.log_at) g_ov.log_at = qpc_now();
     if (ms_since(g_ov.log_at) >= 10000.0) {
-        // The other layer's count: finished on the GPU by now (a frame ago).
-        const uint32_t pixels = g_ov.counts ? g_ov.counts[(j ^ 1) * 4] : 0;
+        // The previous layer's count: finished on the GPU by now (a frame ago).
+        const uint32_t pixels = g_ov.counts ? g_ov.counts[((j + kOverlayRing - 1) % kOverlayRing) * 4] : 0;
         const double share = double(pixels) / (double(g_ov.w) * double(g_ov.h));
         logf(Log::info, "overlay layer (HSF's and ReShade's menus, laid over the warped pictures): %llu made, %llu taken out of the warp, %llu laid over in the last 10 s; the last %u pixels (%.1f%% of the picture)%s",
              (unsigned long long)g_ov.builds, (unsigned long long)g_ov.scrubs, (unsigned long long)g_ov.pastes, pixels, 100.0 * share,
@@ -6056,6 +6088,11 @@ void Warp::frame_at(reshade::api::command_queue* rqueue, ID3D12CommandQueue* nat
 
 void Warp::stop() {
     if (g_dev.ready.load()) teardown();
+}
+
+void SetOverlayOpen(bool open) {
+    g_reshade_overlay_open.store(open, std::memory_order_relaxed);
+    if (!open) g_cursor_move_qpc.store(0, std::memory_order_relaxed);
 }
 
 void ClearTurnLatencyOverlay() { g_input_age.publish(0); }
