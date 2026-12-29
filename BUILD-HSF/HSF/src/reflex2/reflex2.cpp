@@ -165,6 +165,21 @@ void save_flow_camera(float yaw, float pitch, int delay_ms) {
     WritePrivateProfileStringW(L"HSF", L"Reflex2FlowDelay", text, g_ini);
 }
 
+float load_flow_view() {
+    wchar_t text[MAX_PATH] = L"";
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowExe", L"", text, MAX_PATH, g_ini);
+    if (text[0] == L'\0' || _wcsicmp(text, ExeName().c_str()) != 0) return 0.0f;
+    GetPrivateProfileStringW(L"HSF", L"Reflex2FlowView", L"", text, 32, g_ini);
+    return static_cast<float>(_wtof(text));
+}
+
+void save_flow_view(float degrees) {
+    wchar_t text[32];
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowExe", ExeName().c_str(), g_ini);
+    swprintf_s(text, L"%.4g", double(degrees));
+    WritePrivateProfileStringW(L"HSF", L"Reflex2FlowView", text, g_ini);
+}
+
 bool load_flow_stick(float& yaw, float& pitch, int& model, int& delay_ms) {
     wchar_t exe[MAX_PATH] = L"";
     GetPrivateProfileStringW(L"HSF", L"Reflex2FlowExe", L"", exe, MAX_PATH, g_ini);

@@ -27,7 +27,11 @@ void SetSkipCopies(SkipCopiesFn skip);
 // depth take can be tried in a game whose depth is D32.
 void ConvertAllDepth(bool on);
 
-// What the last DLSS call gave. The textures are HSF's copies, readable by any shader, and hold the data of the last call that has run on the GPU, as HSF's list runs after the game's on the same queue.
+// The state HSF's copies rest in, for whoever reads or tags them. Without PIXEL_SHADER_RESOURCE: a compute list refuses every barrier with that in it, the whole list
+// with it (Close gives E_INVALIDARG and nothing of it runs), and a game can make its DLSS calls on async compute.
+constexpr D3D12_RESOURCE_STATES COPY_STATE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+// What the last DLSS call gave. The textures are HSF's copies, in COPY_STATE, and hold the data of the last call that has run on the GPU, as HSF's list runs after the game's on the same queue.
 struct Frame {
   ID3D12Resource* motion = nullptr;
   ID3D12Resource* depth = nullptr;  // R32_FLOAT, the same size as motion when usable
@@ -66,6 +70,8 @@ struct Parameter {
 };
 // What the hook does with a DLSS call (the copy before it goes on, handed over at once). Public for the bench test.
 void Capture(ID3D12GraphicsCommandList* list, const Parameter* parameters);
+// Which NGX feature a handle is (11 frame generation, 1 and 13 DLSS), from the CreateFeature that made it. -1: made before the hooks, so not known for sure.
+int FeatureOf(const void* handle);
 // How many of the D3D12 calls got hooked; what the bench test checks against the real DLL.
 int HookedCalls();
 // How many of those calls the driver's _nvngx.dll has (two on newer drivers), and whether _nvngx.dll has been found yet.

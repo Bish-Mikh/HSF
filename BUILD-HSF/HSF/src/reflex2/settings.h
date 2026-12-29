@@ -116,6 +116,8 @@ void save_sensitivity();
 // measured in. False when there is none or it is for another exe.
 bool load_flow_camera(float& yaw, float& pitch, int& delay_ms);
 void save_flow_camera(float yaw, float pitch, int delay_ms);
+float load_flow_view();
+void save_flow_view(float degrees);
 // The same for the right stick: degrees per unit of camera::stick_at, which of its models (curve * kStickRamps + ramp) and the game's delay for it.
 bool load_flow_stick(float& yaw, float& pitch, int& model, int& delay_ms);
 void save_flow_stick(float yaw, float pitch, int model, int delay_ms);

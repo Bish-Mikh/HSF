@@ -12,6 +12,7 @@
 
 #include "camera_record.h"
 #include "version.h"
+#include "feed_watch.h"
 #include "motion_timing.h"
 #include "dlssg.h"
 #include "dlssg_link.h"
@@ -530,7 +531,9 @@ hsf::frame_checks::GameChecks* g_sl_game_checks = nullptr;  // kept behind g_sl_
 SRWLOCK g_sl_checks_lock = SRWLOCK_INIT;
 
 void SlhMarkVectors();
+std::atomic<ULONGLONG> g_slh_vectors_at{0};  // the game's own vectors last came, through its Streamline
 void SlVectors(void* command_list, void* motion, uint32_t state, const uint32_t extent[4], const float scale[2]) {
+  g_slh_vectors_at.store(GetTickCount64(), std::memory_order_relaxed);
   SlhMarkVectors();
   AcquireSRWLockShared(&g_sl_checks_lock);
   if (g_sl_game_checks != nullptr) g_sl_game_checks->NoteVectors(static_cast<ID3D12GraphicsCommandList*>(command_list), static_cast<ID3D12Resource*>(motion), state, extent, scale);
@@ -2200,6 +2203,7 @@ void SlhDraw(command_list* cmd_list, uint32_t vertices) {
   }
   if (!copy) return;
   g_slh_found.fetch_add(1, std::memory_order_relaxed);
+  if (!g_reflex2 && hsf::slgame::GameTagsHudless()) return;  // the game's own is better; Reflex 2 needs HSF's, for its pair (SlhAfterHud)
   if (is_pattern_b) g_slh_pattern_b.fetch_add(1, std::memory_order_relaxed);
   if (t.render_pass) {
     g_slh_in_render_pass.fetch_add(1, std::memory_order_relaxed);
@@ -3832,11 +3836,80 @@ void DriveMotionChoice() {
   hsf::slgame::SetFlowFill(MotionFrom() != 1 && !g_dlss_wait);
 }
 
+// Feeding DLSS-G where the game starts each present (T3_feed_at_present). ReShade shows HSF only the pictures DLSS-G puts on the screen, on this route. Feeding from there came after
+// frame N's present had begun, so the data had to go in as frame N+1's, and was often still frame N's; and it was sent again for each generated picture (a tester's 3x on an
+// RTX 4080 felt like no frame generation until the game fed DLSS-G itself). The game's own marker names the frame, before DLSS-G starts on it, with that frame's DLSS call already in.
+hsf::FeedWatch g_feed_watch;
+std::atomic<bool> g_feed_direct{false};          // SlOpticalFrame: the game's DLSS data fits as it is, so the marker may hand it over
+std::atomic<ULONGLONG> g_feed_direct_at{0};      // when it last did
+std::atomic<uint32_t> g_feed_direct_failed{0};
+std::atomic<bool> g_feed_changed{false};         // the source changed: the next frame starts generation's history again
+constexpr uint32_t FEED_DIRECT_TRIES = 5;        // refused this often in a row: the older way for this run
+double FeedNowMs() {
+  static const double s_per_ms = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1000.0; }();
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return static_cast<double>(t.QuadPart) / s_per_ms;
+}
+// The part of the game's DLSS data in use, when both textures can go to DLSS-G as they are. False: they need HSF's depth copy or a resize, which need the picture's own turn.
+bool FeedFits(const hsf::ngx::Frame& f, uint32_t extent[4]) {
+  if (f.motion == nullptr || f.depth == nullptr) return false;
+  const D3D12_RESOURCE_DESC m = f.motion->GetDesc(), d = f.depth->GetDesc();
+  if (f.width != 0 && f.height != 0) {
+    if (f.x + f.width > m.Width || f.y + f.height > m.Height || f.x + f.width > d.Width || f.y + f.height > d.Height) return false;
+    extent[0] = f.x;
+    extent[1] = f.y;
+    extent[2] = f.width;
+    extent[3] = f.height;
+    return true;
+  }
+  if (m.Width != d.Width || m.Height != d.Height) return false;
+  extent[0] = extent[1] = 0;
+  extent[2] = static_cast<uint32_t>(m.Width);
+  extent[3] = m.Height;
+  return true;
+}
+// On the game's thread, at its marker for the start of a real frame's present.
+void OnGamePresent(const void* token, uint32_t index) {
+  hsf::ngx::Frame f;
+  const bool have = hsf::ngx::Latest(&f);
+  const double now = FeedNowMs();
+  static std::atomic<uint32_t> s_fed{UINT32_MAX};
+  uint32_t extent[4];
+  if (have && g_feed_direct.load(std::memory_order_acquire) && g_feed_direct_failed.load(std::memory_order_relaxed) < FEED_DIRECT_TRIES && s_fed.load(std::memory_order_relaxed) != index &&
+      FeedFits(f, extent)) {
+    constexpr uint32_t READ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;  // ngx_input.cpp leaves its copies so
+    hsf::slgame::SetOpticalJitter(f.jitter, f.jittered, f.reset || g_feed_changed.exchange(false, std::memory_order_relaxed));
+    if (hsf::slgame::TagAtPresent(token, f.depth, READ, f.motion, READ, extent, f.scale, f.full_res, f.depth_inverted)) {
+      s_fed.store(index, std::memory_order_relaxed);
+      g_feed_direct_failed.store(0, std::memory_order_relaxed);
+      g_feed_direct_at.store(GetTickCount64(), std::memory_order_release);
+      g_feed_watch.Fed(index, f.serial, FeedNowMs() - now);
+    } else if (g_feed_direct_failed.fetch_add(1, std::memory_order_relaxed) + 1 == FEED_DIRECT_TRIES) {
+      hsf::slgame::LogLine("DLSS-G does not take the data at the start of the present: HSF feeds it the older way for this run");
+    }
+  }
+  g_feed_watch.PresentStart(index, have ? f.serial : 0, now);
+  // The HUD finder counts the game's frames by its vectors. With its own frame generation off a game may send Streamline none: the finder then found the HUD once and stood still.
+  if (g_slh_on.load(std::memory_order_relaxed) && GetTickCount64() - g_slh_vectors_at.load(std::memory_order_relaxed) > hsf::motiontiming::EVALUATE_GONE_MS) SlhMarkVectors();
+}
+bool FeedsAtPresent() { return GetTickCount64() - g_feed_direct_at.load(std::memory_order_acquire) <= hsf::motiontiming::OPTICAL_GONE_MS; }
+void ReportFeed() {
+  static ULONGLONG s_next = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (now < s_next) return;
+  s_next = now + 5000;
+  char text[400];
+  if (g_feed_watch.Report(text, sizeof(text))) hsf::slgame::LogLine(text);
+}
+
 // A Direct3D 12 game with its own Streamline, set to optical motion: this frame's motion and depth go through the game's Streamline, at the same place in the frame as BringFrame.
 // The game's DLSS data through NGX when it is there and fits, HSF's flow otherwise.
 void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RESOURCE_STATES state) {
   // DriveMotionChoice, every frame at present, decided which.
+  ReportFeed();
   if (g_sl_game_data || !g_sl_optical) {
+    g_feed_direct.store(false, std::memory_order_release);
     g_sl_ngx_used = false;
     return;
   }
@@ -3844,8 +3917,8 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
   bool use_ngx = false;
   static uint64_t frame_count = 0, ngx_refused_until = 0;
   ++frame_count;
+  hsf::ngx::Frame f;
   if (g_sl_ngx && g_sl_ngx_ok && MotionFrom() != 1 && frame_count >= ngx_refused_until) {
-    hsf::ngx::Frame f;
     if (hsf::ngx::Latest(&f)) use_ngx = NgxFeed(runtime, dev, f, ngx_feed, &Log);
   }
   const bool source_changed = use_ngx != g_sl_ngx_used;
@@ -3857,6 +3930,31 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
     g_sl_ngx_used = used;
   };
   if (use_ngx) {
+    static bool s_marked = false;
+    static const bool s_allowed = hsf::safetry::Allowed("T3_feed_at_present");
+    if (!s_marked) {
+      s_marked = true;
+      if (s_allowed) hsf::safetry::Begin("T3_feed_at_present");
+      hsf::slgame::SetPresentHook(&OnGamePresent);  // without the step it only counts
+    }
+    if (source_changed) g_feed_changed.store(true, std::memory_order_relaxed);
+    uint32_t extent[4];
+    // The debug view is drawn by the feed below, so it keeps the older way.
+    g_feed_direct.store(s_allowed && g_bring_view == 0 && ngx_feed.depth == f.depth && FeedFits(f, extent), std::memory_order_release);
+    if (g_feed_direct.load(std::memory_order_relaxed) && FeedsAtPresent()) {
+      note(true);
+      return;
+    }
+    // The same data for the same frame once is enough: DLSS-G's generated pictures come through here too.
+    static uint64_t s_serial = 0;
+    static uint32_t s_frame = UINT32_MAX;
+    const uint32_t frame = hsf::slgame::OpticalFrame();
+    if (!source_changed && f.serial == s_serial && frame == s_frame && g_bring_view == 0) {
+      g_feed_watch.Skipped();
+      note(true);
+      return;
+    }
+    const double began = FeedNowMs();
     runtime->get_command_queue()->flush_immediate_command_list();
     ngx_feed.device = reinterpret_cast<ID3D12Device*>(dev->get_native());
     ngx_feed.queue = reinterpret_cast<ID3D12CommandQueue*>(runtime->get_command_queue()->get_native());
@@ -3866,6 +3964,9 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
     ngx_feed.tag = &hsf::slgame::TagOptical;
     hsf::slgame::SetOpticalJitter(ngx_feed.jitter, ngx_feed.jittered, ngx_feed.reset || source_changed);
     if (hsf::slbring::Frame(ngx_feed)) {
+      s_serial = f.serial;
+      s_frame = frame;
+      g_feed_watch.Fed(frame, f.serial, FeedNowMs() - began);
       note(true);
       return;
     }
@@ -3873,6 +3974,7 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
     ngx_refused_until = frame_count + hsf::motiontiming::NGX_REFUSED_FRAMES;
     hsf::slgame::LogLine("the game's DLSS data, read through NGX, was refused by the frame feed: flow for the next 120 frames (NGX_REFUSED_FRAMES)");
   }
+  g_feed_direct.store(false, std::memory_order_release);
   note(false);
   const float no_jitter[2] = {0.f, 0.f};
   hsf::slgame::SetOpticalJitter(no_jitter, false, source_changed);
@@ -3901,10 +4003,19 @@ void SlOpticalFrame(effect_runtime* runtime, device* dev, resource target, D3D12
   hsf::slbring::Frame(feed);
 }
 
+// Flow in use, with who makes it: "FLOW" alone read as if LaunchPad was not there.
+const char* FlowSourceLabel() {
+  if (NvofOn()) return "FLOW + NVOF";
+  if (!g_seen.have_motion) return "NO FLOW EFFECT";  // none loaded, or one that gives no texture (it did not compile)
+  if (g_seen.source == SOURCE_LAUNCHPAD) return "FLOW + LAUNCHPAD";
+  if (g_seen.source == SOURCE_LUMENITE) return "FLOW + LUMENITE";
+  return "FLOW";
+}
+
 // What feeds DLSS-G's motion now, for the menu, the overlay and the finder. Flow is never shown as the game's data.
 const char* MotionSourceLabel(bool d3d12) {
   if (g_waiting_dlss) return "WAITING FOR DLSS DATA";
-  if (!g_using_dlss) return "FLOW, NO GAME DATA";
+  if (!g_using_dlss) return FlowSourceLabel();
   if (g_sl_drive && g_sl_game_data) return "GAME DATA (STREAMLINE)";
   if (!d3d12 && LumaLoaded()) return "LUMA (DLSS)";
   return "GAME DLSS (NGX)";
@@ -6997,10 +7108,10 @@ ULONGLONG g_stuck_since = 0;    // frame generation on and not generating since 
 
 HudSetting HudSettingNow(const MenuView& v) {
 #ifdef HSF_SL_GAME
-  if (v.drive) return {&g_sl_hud, "PICTURE FROM BEFORE THE HUD"};
-  if (v.bring) return {&g_checks_enabled, "HUD MASK"};
+  if (v.drive) return {&g_sl_hud, "> PICTURE BEFORE THE HUD"};
+  if (v.bring) return {&g_checks_enabled, "> HUD MASK"};
 #endif
-  if (!v.d3d12 && g_seen.api == device_api::d3d11) return {&g_hud_enabled, "HUD DRAWS KEPT OUT"};
+  if (!v.d3d12 && g_seen.api == device_api::d3d11) return {&g_hud_enabled, "> HUD DRAWS KEPT OUT"};
   return {};
 }
 
@@ -8958,6 +9069,23 @@ void DrawPanel(effect_runtime* runtime) {
     ImGui::SetCursorScreenPos(ImVec2(ui::ControlX(), ImGui::GetCursorScreenPos().y));
     ui::Caps(text, c::AMBER, 0.75f);
   }
+  // The game's HUD kept out of generation (HudSettingNow). On a route with no such setting the row stays, dim and crossed out, so the rows below never move.
+  {
+    const HudSetting hud = HudSettingNow(now);
+    ui::RowLabel("PROTECT GAME HUD", hud.setting != nullptr ? c::RED : c::DIM);
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("%s", hud.setting != nullptr ? "Keeps the game's HUD out of the generated frames, so it does not smear.\n\nTurn it on if the HUD smears or flickers.\nTurn it off if the picture looks wrong with it."
+                                                     : "HSF cannot keep the HUD out of generation in this game.");
+    if (hud.setting != nullptr) {
+      if (ui::Toggle("##hud", hud.setting)) changed = true;
+      ui::RightNote(*hud.setting ? hud.note : "> OFF", *hud.setting ? c::GREEN : c::DIM);
+    } else {
+      static const char* const NAMES[] = {"ON", "OFF"};
+      int none = -1;
+      ui::Choice("##hud", NAMES, 2, &none, 3u);
+      ui::RightNote("> NOT IN THIS GAME", c::DIM);
+    }
+  }
   // 5X and 6X on flow in a D3D12 game that has DLSS: flow keeps up with the game's motion at 3x but falls apart at 6x by eye, and the game's DLSS data is
   // one click away. Not on D3D11 or DX9, which only have flow and pass the eye test at 6x. Advice, not a block: it goes away on DLSS or 4X and below.
   if (now.d3d12 && g_dlss_seen && !g_using_dlss && !g_waiting_dlss && g_dlssg_frames >= 4)
@@ -9337,11 +9465,6 @@ void DrawPanel(effect_runtime* runtime) {
   // ---- Advanced, first of the sections; MOD STACK follows it.
   static bool advanced = false, debug = false, details = false, overlay = false, keybinds = false, colours = false;
   if (ui::Section("##advanced", "ADVANCED", "", &advanced)) {
-    if (const HudSetting hud = HudSettingNow(now); hud.setting != nullptr) {
-      ui::SettingLabel("PROTECT GAME HUD");
-      if (ui::Toggle("##hud", hud.setting)) changed = true;
-      ui::RightNote(hud.note, c::FAINT);
-    }
     if (!now.d3d12 || g_show_all_switches) {
       ui::SettingLabel("KEEP OVERLAYS OUT");
       if (ui::Toggle("##overlays", &g_keep_overlays_out)) changed = true;
@@ -10102,7 +10225,7 @@ void DrawOverlay(bool advanced) {
     const char* route = v.route;
     if (std::strncmp(route, "IN GAME // ", 11) == 0) route += 11;
     line(x, w, y1, "ROUTE", c::DIM, route, c::TEXT);
-    const char* motion_source = "FLOW, NO GAME DATA";
+    const char* motion_source = "FLOW";
 #ifdef HSF_SL_GAME
     motion_source = MotionSourceLabel(v.d3d12);
 #endif
@@ -10110,27 +10233,6 @@ void DrawOverlay(bool advanced) {
     if (!v.d3d12) line(x, w, y1, "DEPTH", c::DIM, DepthSent() ? "FOUND" : "NONE (FLAT)", DepthSent() ? c::TEXT : c::AMBER);
     if (const HudSetting hud = HudSettingNow(v); hud.setting != nullptr)
       line(x, w, y1, "HUD", c::DIM, *hud.setting ? "PROTECTED" : "NOT PROTECTED", *hud.setting ? c::TEXT : c::DIM);
-    const OlderCardMod& older = OlderCardModNow();
-    // XeMFG took its 3x-6x programs from MFG-Unlocker's file (not from the RenoDX unlock add-on).
-    std::string model_lower = xmx.model;
-    for (char& ch : model_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    const bool xmx_uses_mod = fg_engine.running && xmx.hooked > 0 && xmx.published && xmx.max_frames > 1 && model_lower.find("renodx") == std::string::npos &&
-                              model_lower.rfind("hsf itself", 0) != 0;
-    if (older.live && older.family != 5) {
-      if (older.safe_max != 0) std::snprintf(value, sizeof(value), "UP TO %uX", older.safe_max);
-      else std::snprintf(value, sizeof(value), "LOADED");
-      line(x, w, y1, "MFG-UNLOCKER", c::DIM, value, c::AMBER);
-    } else if (older.live || xmx_uses_mod) {
-      // RTX 50 has MFG of its own, so MFG-Unlocker unlocks nothing there; it is loaded all the same, and XeMFG may run on its programs.
-      line(x, w, y1, "MFG-UNLOCKER", c::DIM, xmx_uses_mod ? "LOADED // XEMFG 3X-6X" : "LOADED // NOT NEEDED ON RTX 50", c::TEXT);
-#ifdef HSF_SL_GAME
-    } else if (hsf::unlock::Snapshot().wanted) {
-      // HSF's own unlock (mfg_unlock.h), in this process or the helper: what DLSS-G offers says whether it took.
-      line(x, w, y1, "MFG UNLOCK", c::DIM, hsf::unlock::Snapshot().older ? "BUILT IN // EXPERIMENTAL" : v.max_frames > 1 ? "BUILT IN" : "BUILT IN // 2X SO FAR", v.max_frames > 1 ? c::TEXT : c::AMBER);
-#endif
-    } else {
-      line(x, w, y1, "MFG-UNLOCKER", c::DIM, "NOT IN USE", c::DIM);
-    }
 
     section(x, y1, "REFLEX");
     const char* reflex_mode = v.drive ? (g_reflex_boost ? "GAME + BOOST" : "GAME") : !g_reflex_sleep ? "OFF" : g_reflex_boost ? "ON + BOOST" : "ON";
@@ -10433,7 +10535,7 @@ void OnMonitorFrame(effect_runtime* runtime) {
   strncpy_s(m.api, v.api, _TRUNCATE);
   strncpy_s(m.route, v.route, _TRUNCATE);
   strncpy_s(m.engine, FgEngineName(FgEngine(), XmxNow()), _TRUNCATE);
-  const char* motion = "FLOW, NO GAME DATA";
+  const char* motion = "FLOW";
 #ifdef HSF_SL_GAME
   motion = MotionSourceLabel(v.d3d12);
 #endif

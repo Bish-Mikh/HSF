@@ -19,6 +19,10 @@ void UnhookFunctions();
 // dynamic_resolution_known: an earlier run saw this game's vectors change size, so DLSS-G's dynamic resolution flag is on from the first frame. Otherwise it comes on at the first change
 // seen: Streamline's guide says not to leave it set with fixed-ratio DLSS, as it may cost performance or image quality, so a game cannot just always have it.
 void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known = false);
+// For the first launch in a game, where HSF does not know yet whether it will drive. Watch: after Start with drive off, DLSS-G's plugin stays loaded when the game
+// unloads it (its own FG setting off), as a swap chain made without it can never show generated frames. StartDriving: drive goes on from here, the rest as Start with it.
+void KeepPluginLoaded(bool on);
+void StartDriving(bool dynamic_resolution_known);
 // Call once a frame on the thread that presents: notices the interposer arriving, going away or coming back, and with drive on sets DLSS-G's mode.
 void Poll();
 // RESCAN in the menu: tries the hooks that did not go in again, finds the game's sl.interposer.dll again and asks for DLSS-G's functions again.
@@ -83,6 +87,15 @@ void SetOpticalJitter(const float jitter[2], bool jittered, bool reset);
 // HSF's FPS cap (on screen, 0 = leave the game's own) and Reflex boost, through the game's own Reflex. The cap becomes the game's frame limit for its real frames.
 void SetReflex(uint32_t fps_cap, bool boost);
 
+// Called where the game says a real frame's present starts (its PCL or Reflex marker), on the game's thread, before Streamline hears of it: everything of that frame is on the
+// queue by then, and DLSS-G has not started on it. `token` (sl::FrameToken) goes to TagAtPresent, `index` is its number. The game's marker call is only hooked once this is set.
+using PresentHook = void (*)(const void* token, uint32_t index);
+void SetPresentHook(PresentHook hook);
+// TagOptical for one named frame, from inside the present hook. The textures stay as they are until the present is over, so nothing is copied and no command list is needed.
+bool TagAtPresent(const void* token, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted);
+// The number of the frame TagOptical tags for now, UINT32_MAX with none.
+uint32_t OpticalFrame();
+
 // Called with each frame's vectors on the game's open command list, before they are tagged. Clear it before what it points at goes away; Stop waits for calls in flight.
 using VectorsHook = void (*)(void* command_list, void* motion, uint32_t state, const uint32_t extent[4], const float scale[2]);
 void SetVectorsHook(VectorsHook hook);
@@ -101,6 +114,8 @@ void NoteChecksProblem(const char* problem);
 // The picture before the game's HUD, for DLSS-G. `command_list` is the game's, open, with `back_buffer` in render target state: Streamline copies it there and then.
 // Does nothing, and answers false, while HSF is not generating.
 bool TagHudless(void* command_list, void* back_buffer, uint32_t width, uint32_t height);
+// The game hands DLSS-G a HUD-free picture of its own right now: HSF's would only replace it.
+bool GameTagsHudless();
 // No HUD-free picture for this frame: DLSS-G goes back to working without one, rather than using an old one.
 void ClearHudless();
 // One line in HSF's Streamline log.

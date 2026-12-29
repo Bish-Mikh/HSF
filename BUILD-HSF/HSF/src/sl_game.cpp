@@ -1,15 +1,15 @@
 // See sl_game.h. Hooks are written here, in HSF's own code: a 5-byte jump at the start of each function goes to a relay in a page HSF allocates near the module, which
 // jumps to the hook; the hook calls a trampoline holding the moved prologue, which jumps back. Anything unexpected at a function's start means no hook there, only a log line.
 #include "sl_game.h"
-#include "ui_tags.h"
 #include "xmx.h"
 #include "hsf_log.h"
 #include "version.h"
+#include "frame_pick.h"
 #include "motion_timing.h"
 
 #include "hook_patch.h"
+#include "safe_read.h"
 #include "safe_try.h"
-#include "dfg_clamp_policy.h"
 
 #include <windows.h>
 #include <psapi.h>
@@ -19,8 +19,8 @@
 #include <sl.h>
 #include <sl_consts.h>
 #include <sl_dlss_g.h>
-#include <sl_dlss.h>
 #include <sl_pcl.h>
+#include <sl_dlss.h>
 #include <sl_reflex.h>
 
 #include <algorithm>
@@ -33,7 +33,6 @@
 #include <cwctype>
 #include <iterator>
 #include <new>
-#include <vector>
 
 namespace hsf::slgame {
 namespace {
@@ -42,6 +41,7 @@ namespace {
 
 // No C++ objects in these: they use structured exceptions.
 bool SafeCopy(void* to, const void* from, size_t bytes) {
+  if (RunsOff(from, bytes)) return false;  // the bigger reads below can pass the end of the stack
   __try {
     std::memcpy(to, from, bytes);
     return true;
@@ -136,14 +136,6 @@ const char* FeatureName(uint32_t feature) {
 // ---- What has been seen ----
 
 enum Kind : uint32_t { KIND_SET_TAG, KIND_TAG_FOR_FRAME, KIND_EVALUATE, KIND_COUNT };
-ui_tags::Tracker g_game_ui;
-std::atomic<bool> g_ui_pair_logged{false};
-
-void ObserveGameUi(uint32_t frame, uint32_t viewport, const sl::ResourceTag* tags, uint32_t count, bool command) {
-  if (g_game_ui.Observe(frame, viewport, tags, count, command, GetTickCount64()) == ui_tags::Match::MatchingExtent &&
-      !g_ui_pair_logged.exchange(true, std::memory_order_relaxed)) Line("UI inputs: game HUD-less color and UI are paired with matching extents.");
-}
-
 const char* const KIND_NAMES[KIND_COUNT] = {"slSetTag", "slSetTagForFrame", "slEvaluateFeature input"};
 
 // One tag type sent through one call on one viewport. A line is written when anything but the texture itself changes, because pools swap textures every frame.
@@ -394,8 +386,6 @@ using SetDlssOptionsFn = sl::Result (*)(const sl::ViewportHandle&, const sl::DLS
 using SetDlssgOptionsFn = sl::Result (*)(const sl::ViewportHandle&, const sl::DLSSGOptions&);
 using GetDlssgStateFn = sl::Result (*)(const sl::ViewportHandle&, sl::DLSSGState&, const sl::DLSSGOptions*);
 using SetReflexOptionsFn = sl::Result (*)(const sl::ReflexOptions&);
-using ReflexSleepFn = sl::Result (*)(const sl::FrameToken&);
-using PclSetMarkerFn = sl::Result (*)(sl::PCLMarker, const sl::FrameToken&);
 using SetFeatureLoadedFn = sl::Result (*)(sl::Feature, bool);
 using IsFeatureLoadedFn = sl::Result (*)(sl::Feature, bool&);
 
@@ -413,81 +403,6 @@ thread_local bool t_own_options_call = false;
 // The game sent options HSF overrides (its mode or frame count differ from HSF's): tools hooked on the entry saw the game's, so DriveFrame sends HSF's again.
 std::atomic<bool> g_options_echo{false};
 SetReflexOptionsFn g_real_reflex_options = nullptr;
-ReflexSleepFn g_real_reflex_sleep = nullptr;
-PclSetMarkerFn g_real_pcl_marker = nullptr;
-std::atomic<bool> g_indirect_display{false}, g_indirect_reflex_active{false};
-std::atomic<uint32_t> g_indirect_refresh_mhz{0}, g_game_reflex_mode_atomic{0};
-std::atomic<uint64_t> g_last_reflex_sleep_tick_ms{0}, g_indirect_fallback_sleeps{0};
-
-void RefreshIndirectDisplayState() {
-  const HWND foreground = GetForegroundWindow();
-  DWORD pid = 0;
-  if (foreground) GetWindowThreadProcessId(foreground, &pid);
-  if (pid != GetCurrentProcessId()) return;
-  const HMONITOR monitor = MonitorFromWindow(GetAncestor(foreground, GA_ROOT), MONITOR_DEFAULTTONULL);
-  if (!monitor) return;
-  static HMONITOR s_last_monitor = nullptr;
-  static ULONGLONG s_last_query_ms = 0;
-  const ULONGLONG tick = GetTickCount64();
-  if (monitor == s_last_monitor && tick - s_last_query_ms < 5000) return;
-  s_last_monitor = monitor;
-  s_last_query_ms = tick;
-
-  bool indirect = false;
-  double refresh_hz = 0.0;
-  MONITORINFOEXW mi{};
-  mi.cbSize = sizeof(mi);
-  if (GetMonitorInfoW(monitor, &mi)) {
-    UINT32 path_count = 0, mode_count = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) == ERROR_SUCCESS &&
-        path_count > 0 && mode_count > 0) {
-      std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-      std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-      if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
-                             &mode_count, modes.data(), nullptr) == ERROR_SUCCESS) {
-        paths.resize(path_count);
-        for (const auto& path : paths) {
-          DISPLAYCONFIG_SOURCE_DEVICE_NAME source_name{};
-          source_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-          source_name.header.size = sizeof(source_name);
-          source_name.header.adapterId = path.sourceInfo.adapterId;
-          source_name.header.id = path.sourceInfo.id;
-          if (DisplayConfigGetDeviceInfo(&source_name.header) != ERROR_SUCCESS) continue;
-          if (_wcsicmp(source_name.viewGdiDeviceName, mi.szDevice) != 0) continue;
-          const uint32_t tech = static_cast<uint32_t>(path.targetInfo.outputTechnology);
-          indirect = (tech == 16u || tech == 17u);
-          if (!indirect) {
-            DISPLAYCONFIG_ADAPTER_NAME adapter{};
-            adapter.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
-            adapter.header.size = sizeof(adapter);
-            adapter.header.adapterId = path.targetInfo.adapterId;
-            if (DisplayConfigGetDeviceInfo(&adapter.header) == ERROR_SUCCESS) {
-              indirect = (_wcsnicmp(adapter.adapterDevicePath, L"\\\\?\\ROOT#", 9) == 0 ||
-                          _wcsnicmp(adapter.adapterDevicePath, L"\\\\?\\SWD#", 8) == 0);
-            }
-          }
-          if (path.targetInfo.refreshRate.Denominator > 0) {
-            refresh_hz = static_cast<double>(path.targetInfo.refreshRate.Numerator) /
-                         static_cast<double>(path.targetInfo.refreshRate.Denominator);
-          }
-          break;
-        }
-      }
-    }
-    if (refresh_hz < 20.0 || refresh_hz > 1000.0) {
-      DEVMODEW dm{};
-      dm.dmSize = sizeof(dm);
-      if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 20) {
-        refresh_hz = static_cast<double>(dm.dmDisplayFrequency);
-      }
-    }
-  }
-  const uint32_t mhz = (refresh_hz >= 20.0 && refresh_hz <= 1000.0)
-      ? static_cast<uint32_t>(std::lround(refresh_hz * 1000.0))
-      : 0u;
-  g_indirect_display.store(indirect, std::memory_order_relaxed);
-  g_indirect_refresh_mhz.store(mhz, std::memory_order_relaxed);
-}
 SetFeatureLoadedFn g_real_set_loaded = nullptr;
 IsFeatureLoadedFn g_is_loaded = nullptr;
 using IsSupportedFn = sl::Result (*)(sl::Feature, const sl::AdapterInfo&);
@@ -496,9 +411,9 @@ IsSupportedFn g_is_supported = nullptr;
 // ---- Driving DLSS-G ----
 
 std::atomic<bool> g_drive{false};
+std::atomic<bool> g_keep_plugin{false};  // KeepPluginLoaded
 std::atomic<bool> g_allowed{false};
 std::atomic<bool> g_focus_hold{false};  // the game's window is not in front, or only just came back: generation off (SetFocusHold)
-std::atomic<ULONGLONG> g_stall_recover_until{0};  // brief OFF->ON pulse when DLSS-G stays ON with <=1 frame presented after scene cuts
 std::atomic<uint32_t> g_want_frames{1};
 std::atomic<uint32_t> g_viewport{0};
 std::atomic<ULONGLONG> g_last_evaluate{0};
@@ -509,6 +424,12 @@ std::atomic<bool> g_camera_rebuild{false};
 std::atomic<bool> g_cut_check{true}, g_quick_off{false}, g_score_guard{false};
 std::atomic<bool> g_vectors_doubted{false};
 std::atomic<VectorsHook> g_vectors_hook{nullptr};
+// The game's markers, slPCLSetMarker or the older slReflexSetMarker: the same call, with the same number for the start of a present.
+using SetMarkerFn = sl::Result (*)(sl::PCLMarker, const sl::FrameToken&);
+SetMarkerFn g_real_marker = nullptr;
+std::atomic<PresentHook> g_present_hook{nullptr};
+bool g_asked_marker = false;                        // under g_lock
+std::atomic<ULONGLONG> g_tagged_at_present{0};      // when TagAtPresent last worked
 std::atomic<const GameWatch*> g_game_watch{nullptr};
 std::atomic<float> g_mvec_scale_x{0.0f}, g_mvec_scale_y{0.0f};
 // Optical motion: wanted, when TagOptical last ran, and what the constants then get.
@@ -547,8 +468,6 @@ std::atomic<ULONGLONG> g_last_game_vectors{0};
 std::atomic<uint32_t> g_game_vectors_streak{0};
 // When the game last sent its own slSetConstants. With its DLSS off a game may send none at all (PBZ, Unreal), and DLSS-G has no frame without them: optical motion then sends HSF's own.
 std::atomic<ULONGLONG> g_last_game_constants{0};
-std::atomic<uint32_t> g_last_constants_token{0};
-std::atomic<bool> g_has_constants_token{false};
 // The lens of the game's last sound constants: its projection stays right when the game stops sending them (its own frame generation switched off), unlike its camera,
 // which moves on. For SendOwnConstants. Under g_lock.
 struct Lens {
@@ -583,6 +502,9 @@ struct TokenAsked {
 };
 constexpr size_t TOKEN_THREADS = 4;
 TokenAsked g_tokens_asked[TOKEN_THREADS] = {};  // under g_lock
+FramePick g_frame_pick;  // under g_lock; for HSF's HUD-free picture, which goes on while the game draws
+// When the game last tagged a HUD-free picture of its own (most do only while their own frame generation is on).
+std::atomic<ULONGLONG> g_last_game_hudless{0};
 // The lowest is the first guess. If DLSS-G shows nothing with it, the state poll switches to the highest, and back (an RHI thread a frame behind would make the lowest wrong).
 std::atomic<bool> g_token_pick_highest{false};
 // When HSF last sent its own constants and Streamline took them.
@@ -704,6 +626,16 @@ void NoteGameVectors(const sl::FrameToken* frame, uint32_t viewport, const sl::R
   }
 }
 
+// The game hands DLSS-G its own picture without the HUD.
+void NoteGameHudless(const sl::ResourceTag* tags, uint32_t count) {
+  for (uint32_t i = 0; i < count && tags != nullptr; ++i) {
+    sl::BufferType type = 0;
+    sl::Resource* resource = nullptr;
+    if (SafeCopy(&type, &tags[i].type, sizeof(type)) && type == sl::kBufferTypeHUDLessColor && SafeCopy(&resource, &tags[i].resource, sizeof(resource)) && resource != nullptr)
+      g_last_game_hudless.store(GetTickCount64(), std::memory_order_relaxed);
+  }
+}
+
 // The game's own data, from its evaluates or from its own tags, came recently and in a run.
 bool GameDataFlowing(ULONGLONG now, ULONGLONG gone_ms) {
   return (now - g_last_evaluate.load(std::memory_order_relaxed) <= gone_ms && g_evaluate_streak.load(std::memory_order_relaxed) >= EVALUATE_STREAK_TO_START) ||
@@ -714,20 +646,17 @@ ULONGLONG LastGameData() { return std::max(g_last_evaluate.load(std::memory_orde
 
 sl::Result HookSetTag(const sl::ViewportHandle& viewport, const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd) {
   InFlight in_flight;
-  if (const GameWatch* const watch = g_game_watch.load(std::memory_order_acquire)) {
-    const bool has_tok = g_has_constants_token.load(std::memory_order_acquire);
-    watch->tags(tags, count, cmd, has_tok, has_tok ? g_last_constants_token.load(std::memory_order_relaxed) : 0);
-  }
+  if (const GameWatch* const watch = g_game_watch.load(std::memory_order_acquire)) watch->tags(tags, count, cmd, false, 0);
   {
     Lock lock;
     const uint32_t vp = SafeViewport(&viewport);
     for (uint32_t i = 0; i < count && tags != nullptr; ++i) SeeTag(KIND_SET_TAG, vp, &tags[i], cmd != nullptr);
     NoteGameVectors(nullptr, vp, tags, count);
+    NoteGameHudless(tags, count);
     Summary();
   }
   const sl::Result result = g_real_set_tag(viewport, tags, count, cmd);
   Lock lock;
-  if (result == sl::Result::eOk) ObserveGameUi(UINT32_MAX, SafeViewport(&viewport), tags, count, cmd != nullptr);
   NoteResult("slSetTag", result);
   return result;
 }
@@ -741,11 +670,11 @@ sl::Result HookTagForFrame(const sl::FrameToken& frame, const sl::ViewportHandle
     const uint32_t vp = SafeViewport(&viewport);
     for (uint32_t i = 0; i < count && tags != nullptr; ++i) SeeTag(KIND_TAG_FOR_FRAME, vp, &tags[i], cmd != nullptr);
     NoteGameVectors(&frame, vp, tags, count);
+    NoteGameHudless(tags, count);
     Summary();
   }
   const sl::Result result = g_real_tag_for_frame(frame, viewport, tags, count, cmd);
   Lock lock;
-  if (result == sl::Result::eOk) ObserveGameUi(SafeToken(&frame), SafeViewport(&viewport), tags, count, cmd != nullptr);
   NoteResult("slSetTagForFrame", result);
   return result;
 }
@@ -848,10 +777,7 @@ sl::Result HookConstants(const sl::Constants& values, const sl::FrameToken& fram
   alignas(16) unsigned char fixed_bytes[CONSTANTS_BYTES] = {};
   bool use_fixed = false;
   g_last_game_constants.store(GetTickCount64(), std::memory_order_relaxed);
-  const uint32_t ctok = SafeToken(&frame);
-  g_last_constants_token.store(ctok, std::memory_order_relaxed);
-  g_has_constants_token.store(true, std::memory_order_release);
-  if (const GameWatch* const watch = g_game_watch.load(std::memory_order_acquire)) watch->constants(&values, ctok, SafeViewport(&viewport));
+  if (const GameWatch* const watch = g_game_watch.load(std::memory_order_acquire)) watch->constants(&values, SafeToken(&frame), SafeViewport(&viewport));
   {
     Lock lock;
     const uint32_t token = SafeToken(&frame);
@@ -1080,6 +1006,7 @@ sl::Result HookGetToken(sl::FrameToken*& token, const uint32_t* frame_index) {
     const uint32_t index = SafeToken(token);
     SeeToken(index);
     NoteTokenAsked(token, index);
+    g_frame_pick.Asked(token, index);
   }
   if (g_tracing) Line("slGetNewFrameToken -> %u%s", token != nullptr ? SafeToken(token) : UINT32_MAX, frame_index != nullptr ? " (game gave the index)" : "");
   NoteResult("slGetNewFrameToken", result);
@@ -1189,97 +1116,57 @@ sl::Result HookReflexOptions(const sl::ReflexOptions& options) {
   g_reflex_sent_cap.store(cap, std::memory_order_relaxed);
   g_reflex_sent_boost.store(boost ? 1 : 0, std::memory_order_relaxed);
   g_reflex_sent_shown.store(shown_now, std::memory_order_relaxed);
-  RefreshIndirectDisplayState();
-  const bool indirect = g_indirect_display.load(std::memory_order_relaxed);
-  const double refresh_hz = static_cast<double>(g_indirect_refresh_mhz.load(std::memory_order_relaxed)) / 1000.0;
-  const uint32_t raw_game_mode = static_cast<uint32_t>(o.mode);
-  const uint32_t raw_game_limit = o.frameLimitUs;
-  g_game_reflex_mode_atomic.store(raw_game_mode, std::memory_order_relaxed);
-
   // The game's own limit with its FG off is for real frames, but with DLSS-G on Reflex counts it on screen: PBZ's 60 fps limit held the screen at 60, so 2x gave
   // 30 real frames and 5x gave 12. Divided by the frames shown, the game keeps its own real rate. HSF's cap, when set, wins as before.
   const bool scale_game_limit = drive && cap == 0 && o.frameLimitUs != 0 && shown_now > 1 && !g_game_fg_on.load(std::memory_order_relaxed);
-  const bool force_drive = drive && (o.mode == sl::ReflexMode::eOff || cap != 0 || scale_game_limit || (boost && o.mode != sl::ReflexMode::eLowLatencyWithBoost));
-  const auto indirect_res = hsf::fractional::ResolveReflexOptions(
-      indirect, refresh_hz, raw_game_mode, raw_game_limit, 0u, 0u, 0u, false);
-  const bool force_indirect = indirect && indirect_res.indirect_override;
-  const bool force = force_drive || force_indirect;
+  const bool force = drive && (o.mode == sl::ReflexMode::eOff || cap != 0 || scale_game_limit || (boost && o.mode != sl::ReflexMode::eLowLatencyWithBoost));
   {
     // The game sends this every frame.
     static uint32_t s_last_mode = UINT32_MAX, s_last_limit = UINT32_MAX;
     Lock lock;
-    if (raw_game_mode != s_last_mode || raw_game_limit != s_last_limit) {
-      s_last_mode = raw_game_mode;
-      s_last_limit = raw_game_limit;
-      Line("game's slReflexSetOptions mode %u (0 off, 1 low latency, 2 boost) frame limit %u us struct v%zu%s", s_last_mode, s_last_limit, o.structVersion, force ? ", HSF adjusts Reflex" : "");
+    if (static_cast<uint32_t>(o.mode) != s_last_mode || o.frameLimitUs != s_last_limit) {
+      s_last_mode = static_cast<uint32_t>(o.mode);
+      s_last_limit = o.frameLimitUs;
+      Line("game's slReflexSetOptions mode %u (0 off, 1 low latency, 2 boost) frame limit %u us struct v%zu%s", s_last_mode, s_last_limit, o.structVersion, force ? ", HSF sends low latency instead" : "");
     }
   }
-  if (!force) {
-    g_indirect_reflex_active.store(indirect && o.mode != sl::ReflexMode::eOff, std::memory_order_relaxed);
-    return g_real_reflex_options(options);
-  }
-  if (force_drive) {
-    if (boost) o.mode = sl::ReflexMode::eLowLatencyWithBoost;
-    else if (o.mode == sl::ReflexMode::eOff) o.mode = sl::ReflexMode::eLowLatency;
-    if (cap != 0) o.frameLimitUs = indirect ? hsf::fractional::CeilRefreshPeriodUs(static_cast<double>(cap)) : static_cast<uint32_t>(1000000ull / cap);
-    else if (scale_game_limit) {
-      const uint32_t game_limit = o.frameLimitUs;
-      o.frameLimitUs = game_limit / shown_now;
-      static uint32_t s_last_game = 0, s_last_shown = 0, s_lines = 0;
-      if ((game_limit != s_last_game || shown_now != s_last_shown) && s_lines < 40) {
-        s_last_game = game_limit;
-        s_last_shown = shown_now;
-        ++s_lines;
-        Lock lock;
-        Line("the game's frame limit %u us is for its real frames: Reflex gets %u us, for %u shown per real frame", game_limit, o.frameLimitUs, shown_now);
-      }
+  if (!force) return g_real_reflex_options(options);
+  if (boost) o.mode = sl::ReflexMode::eLowLatencyWithBoost;
+  else if (o.mode == sl::ReflexMode::eOff) o.mode = sl::ReflexMode::eLowLatency;
+  // The cap is on screen, and with DLSS-G on Reflex's limit already counts the frames shown, so it goes as it is. Multiplying it by the frames shown per real frame
+  // (as HSF did) limited twice: Shadows at a 155 cap and 6x made 4.5 real frames a second, 26 on screen.
+  if (cap != 0) o.frameLimitUs = static_cast<uint32_t>(1000000ull / cap);
+  else if (scale_game_limit) {
+    const uint32_t game_limit = o.frameLimitUs;
+    o.frameLimitUs = game_limit / shown_now;
+    static uint32_t s_last_game = 0, s_last_shown = 0, s_lines = 0;
+    if ((game_limit != s_last_game || shown_now != s_last_shown) && s_lines < 40) {
+      s_last_game = game_limit;
+      s_last_shown = shown_now;
+      ++s_lines;
+      Lock lock;
+      Line("the game's frame limit %u us is for its real frames: Reflex gets %u us, for %u shown per real frame", game_limit, o.frameLimitUs, shown_now);
     }
   }
-  if (indirect) {
-    if (o.mode == sl::ReflexMode::eOff) o.mode = sl::ReflexMode::eLowLatency;
-    const uint32_t ceil_us = hsf::fractional::CeilRefreshPeriodUs(refresh_hz);
-    if (ceil_us > o.frameLimitUs) o.frameLimitUs = ceil_us;
-  }
-  g_indirect_reflex_active.store(indirect && o.mode != sl::ReflexMode::eOff, std::memory_order_relaxed);
   return g_real_reflex_options(o);
-}
-
-sl::Result HookReflexSleep(const sl::FrameToken& frame) {
-  InFlight in_flight;
-  const sl::Result result = g_real_reflex_sleep(frame);
-  if (result == sl::Result::eOk) g_last_reflex_sleep_tick_ms.store(GetTickCount64(), std::memory_order_relaxed);
-  return result;
-}
-
-sl::Result HookPclSetMarker(sl::PCLMarker marker, const sl::FrameToken& frame) {
-  InFlight in_flight;
-  thread_local bool inside_indirect_sleep = false;
-  if (!inside_indirect_sleep && marker == sl::PCLMarker::eSimulationStart && g_real_reflex_sleep != nullptr) {
-    const HWND foreground = GetForegroundWindow();
-    DWORD pid = 0;
-    if (foreground) GetWindowThreadProcessId(foreground, &pid);
-    const bool fg = (pid == GetCurrentProcessId());
-    if (hsf::fractional::ShouldRunIndirectFallbackSleep(
-            g_indirect_display.load(std::memory_order_relaxed), fg,
-            g_indirect_reflex_active.load(std::memory_order_relaxed),
-            g_game_reflex_mode_atomic.load(std::memory_order_relaxed),
-            GetTickCount64(), g_last_reflex_sleep_tick_ms.load(std::memory_order_relaxed))) {
-      inside_indirect_sleep = true;
-      const sl::Result sres = g_real_reflex_sleep(frame);
-      inside_indirect_sleep = false;
-      if (sres == sl::Result::eOk && g_indirect_fallback_sleeps.fetch_add(1, std::memory_order_relaxed) == 0) {
-        Line("Indirect display: FG-OFF Reflex sleep active before eSimulationStart.");
-      }
-    }
-  }
-  return g_real_pcl_marker(marker, frame);
 }
 
 // With its FG setting off, a game can unload DLSS-G's plugin before making its swap chain, and then that swap chain is not Streamline's and DLSS-G can never present. So while HSF drives, the
 // plugin stays loaded, and the game's mode off is all that "off" means.
+sl::Result HookMarker(sl::PCLMarker marker, const sl::FrameToken& token) {
+  InFlight in_flight;
+  if (marker == sl::PCLMarker::ePresentStart) {
+    const uint32_t index = SafeToken(&token);
+    if (const PresentHook hook = g_present_hook.load(std::memory_order_acquire)) hook(&token, index);
+    Lock lock;
+    g_frame_pick.Presented(index, GetTickCount64());
+  }
+  return g_real_marker(marker, token);
+}
+
 sl::Result HookSetFeatureLoaded(sl::Feature feature, bool loaded) {
   InFlight in_flight;
-  const bool keep = g_drive.load(std::memory_order_relaxed) && feature == sl::kFeatureDLSS_G && !loaded;
+  const bool keep = (g_drive.load(std::memory_order_relaxed) || g_keep_plugin.load(std::memory_order_relaxed)) && feature == sl::kFeatureDLSS_G && !loaded;
   {
     Lock lock;
     Line("game's slSetFeatureLoaded %s(%u) %s%s", FeatureName(feature), feature, loaded ? "true" : "false", keep ? ", HSF keeps it loaded" : "");
@@ -1312,13 +1199,13 @@ Hook g_hooks[] = {
     {"slGetFeatureFunction", reinterpret_cast<void*>(&HookGetFunction), reinterpret_cast<void**>(&g_real_get_function)},
     {"slSetFeatureLoaded", reinterpret_cast<void*>(&HookSetFeatureLoaded), reinterpret_cast<void**>(&g_real_set_loaded)},
 };
+constexpr const char* MARKER = "slPCLSetMarker";  // slReflexSetMarker goes in under this name too
 // Found through slGetFeatureFunction, in other modules.
 Hook g_feature_hooks[] = {
     {"slDLSSSetOptions", reinterpret_cast<void*>(&HookDlssOptions), reinterpret_cast<void**>(&g_real_dlss_options)},
     {"slDLSSGSetOptions", reinterpret_cast<void*>(&HookDlssgOptions), reinterpret_cast<void**>(&g_real_dlssg_options)},
     {"slReflexSetOptions", reinterpret_cast<void*>(&HookReflexOptions), reinterpret_cast<void**>(&g_real_reflex_options)},
-    {"slReflexSleep", reinterpret_cast<void*>(&HookReflexSleep), reinterpret_cast<void**>(&g_real_reflex_sleep)},
-    {"slPCLSetMarker", reinterpret_cast<void*>(&HookPclSetMarker), reinterpret_cast<void**>(&g_real_pcl_marker)},
+    {MARKER, reinterpret_cast<void*>(&HookMarker), reinterpret_cast<void**>(&g_real_marker)},
 };
 
 // H1: what the plugin hook hands out in place of slDLSSGSetOptions, a stub in DLSS-G's own module that jumps to the relay, a jump to HookDlssgOptions in a code page that
@@ -1348,6 +1235,7 @@ void InstallFeatureHook(const char* name, void* function) {
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(function), &owner)) GetModuleFileNameW(owner, path, MAX_PATH);
     Line("slDLSSGSetOptions %p lives in %p: %ls", function, static_cast<void*>(owner), path);
   }
+  if (std::strcmp(name, MARKER) == 0 && g_present_hook.load(std::memory_order_relaxed) == nullptr) return;  // nobody wants it: the game's call stays as it is
   for (Hook& hook : g_feature_hooks)
     if (std::strcmp(hook.name, name) == 0 && function != nullptr) Install(hook, static_cast<uint8_t*>(function));
 }
@@ -1851,6 +1739,9 @@ void SetScoreGuard(bool on) {
 
 void SetVectorsHook(VectorsHook hook) { g_vectors_hook.store(hook, std::memory_order_release); }
 bool InGameDlssEvaluate() { return t_dlss_evaluates > 0; }
+void SetPresentHook(PresentHook hook) { g_present_hook.store(hook, std::memory_order_release); }
+uint32_t OpticalFrame() { return SafeToken(g_last_frame.load(std::memory_order_relaxed)); }
+
 void SetGameWatch(const GameWatch* watch) { g_game_watch.store(watch, std::memory_order_release); }
 
 void NoteScore(float warp, float none, float better, float worse, float moving, int kind) {
@@ -1970,7 +1861,8 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   g_game_dlss_on.store(false);
   for (TokenAsked& t : g_tokens_asked) t = {};
   g_token_pick_highest.store(false);
-  g_stall_recover_until.store(0);
+  g_frame_pick.Reset();
+  g_last_game_hudless.store(0);
   g_own_constants_last.store(0);
   g_count_direct.store(-1);
   g_options_echo.store(false);
@@ -1992,6 +1884,9 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   g_picture_cuts_no_reset.store(0);
   g_evaluate_gap_ms.store(0.0f);
   g_vectors_hook.store(nullptr);
+  g_present_hook.store(nullptr);
+  g_asked_marker = false;
+  g_tagged_at_present.store(0);
   g_mv_width.store(0);
   g_mv_height.store(0);
   g_output_width.store(0);
@@ -2016,6 +1911,17 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   AdoptOptionsStub();
   ScanPlugins();
   WatchLoads();
+}
+
+void KeepPluginLoaded(bool on) { g_keep_plugin.store(on); }
+
+void StartDriving(bool dynamic_resolution_known) {
+  Lock lock;
+  if (!g_started || g_drive.load()) return;
+  if (dynamic_resolution_known) g_dynamic.store(true);
+  g_next_poll = 0;
+  g_drive.store(true);
+  Line("=== driving DLSS-G inside the game from here on ===");
 }
 
 // Under g_lock, after slGetFeatureFunction answered eErrorFeatureMissing for DLSS-G (its feature context is gone). That comes both when the game left DLSS-G
@@ -2082,10 +1988,7 @@ static void DriveFrame() {
   // The score judges the game's vectors, which optical motion does not use.
   const bool doubted = g_score_guard.load(std::memory_order_relaxed) && g_vectors_doubted.load(std::memory_order_relaxed) && !OpticalActive();
   const bool focus_hold = g_focus_hold.load(std::memory_order_relaxed);
-  const ULONGLONG recover_until = g_stall_recover_until.load(std::memory_order_relaxed);
-  const bool stall_recover = recover_until != 0 && now < recover_until;
-  if (recover_until != 0 && now >= recover_until) g_stall_recover_until.store(0, std::memory_order_relaxed);
-  bool on = allowed && !focus_hold && !stall_recover && data_flowing && !doubted;
+  bool on = allowed && !focus_hold && data_flowing && !doubted;
   uint32_t frames = std::max(g_want_frames.load(std::memory_order_relaxed), 1u);
   const uint32_t max_frames = g_max_frames.load(std::memory_order_relaxed);
   if (max_frames != 0) frames = std::min(frames, max_frames);
@@ -2104,7 +2007,6 @@ static void DriveFrame() {
   if (echo) std::snprintf(why, sizeof(why), ", again after the game's own options");
   else if (!allowed) std::snprintf(why, sizeof(why), ", frame generation is off in HSF");
   else if (focus_hold) std::snprintf(why, sizeof(why), ", the game's window is not in front");
-  else if (stall_recover) std::snprintf(why, sizeof(why), ", recovering stalled DLSS-G");
   else if (!data_flowing) {
     const ULONGLONG gone = now - LastGameData();
     if (gone > gone_ms) std::snprintf(why, sizeof(why), ", no vectors for %llu ms", gone);
@@ -2126,6 +2028,15 @@ static void DriveFrame() {
 
   sl::Result result = sl::Result::eOk;
   uint32_t optimal_width = 0, optimal_height = 0;
+  const bool turns = on != g_generating.load(std::memory_order_relaxed);
+  // Said before the call too: in Crimson Desert the log ended right here, and nothing told whether DLSS-G ever came back.
+  static uint32_t s_turn_lines = 0;
+  if (turns && s_turn_lines < 40) {
+    ++s_turn_lines;
+    Lock lock;
+    Line("HSF asks DLSS-G to turn %s now", on ? "ON" : "off");
+  }
+  const ULONGLONG asked_at = GetTickCount64();
   {
     OptionsLock options_lock;
     const Hook& options_hook = FeatureHook("slDLSSGSetOptions");
@@ -2155,6 +2066,10 @@ static void DriveFrame() {
     } else {
       result = send(viewport, options);
     }
+  }
+  if (const ULONGLONG took = GetTickCount64() - asked_at; took >= 500) {
+    Lock lock;
+    Line("DLSS-G took %llu ms to turn %s", took, on ? "ON" : "off");
   }
   static uint32_t s_echo_lines = 0;
   if (echo && ++s_echo_lines > 20) return;  // a game that sends options every frame would fill the log
@@ -2364,6 +2279,7 @@ void Poll() {
       ForEachHook([](Hook& hook) { Remove(hook); });
       g_interposer = module;
       g_asked_features = false;
+      g_asked_marker = false;
       g_have_options.store(false);
       g_dlssg_missing_asks.store(0);
       {
@@ -2372,6 +2288,14 @@ void Poll() {
         g_get_dlssg_state = nullptr;
       }
       if (module != nullptr) HookInterposer(module);
+    }
+    if (!g_asked_marker && g_asked_features && g_present_hook.load(std::memory_order_relaxed) != nullptr) {
+      g_asked_marker = true;
+      if (AskFor(sl::kFeaturePCL, MARKER) == nullptr) {
+        // Streamline before 2.4 or so has the marker with Reflex.
+        void* const older = AskFor(sl::kFeatureReflex, "slReflexSetMarker");
+        if (older != nullptr) InstallFeatureHook(MARKER, older);
+      }
     }
     // HSF may have arrived after the game asked for these, so ask too. Only reads a pointer. Waits until frames run, as Streamline must be up, and tries again now and then until DLSS-G answers.
     if (!g_asked_features && g_frames > 30 && g_real_get_function != nullptr && now >= g_next_ask) {
@@ -2384,8 +2308,6 @@ void Poll() {
       void* const state = AskFor(sl::kFeatureDLSS_G, "slDLSSGGetState");
       AskFor(sl::kFeatureDLSS, "slDLSSSetOptions");
       AskFor(sl::kFeatureReflex, "slReflexSetOptions");
-      AskFor(sl::kFeatureReflex, "slReflexSleep");
-      AskFor(sl::kFeaturePCL, "slPCLSetMarker");
       g_asked_features = options != nullptr;
       g_have_options.store(options != nullptr);
       OptionsLock options_lock;
@@ -2452,7 +2374,7 @@ void Poll() {
   // HSF picks the frame itself (no evaluates, no game tags, its own constants). If its tags land and DLSS-G still shows nothing for a few seconds, the frame
   // it picked is not the one being presented: try the other end of the recent tokens. No setting for anyone to change; the log says which one works.
   const ULONGLONG t = GetTickCount64();
-  const bool own_frame = OpticalActive() && t - g_own_constants_last.load(std::memory_order_relaxed) <= 1000;
+  const bool own_frame = OpticalActive() && t - g_tagged_at_present.load(std::memory_order_relaxed) > 1000 && t - g_own_constants_last.load(std::memory_order_relaxed) <= 1000;
   uint32_t& s_idle_polls = g_run.idle_polls;
   bool& s_told_working = g_run.told_working;
   if (own_frame && g_generating.load(std::memory_order_relaxed) && state.numFramesActuallyPresented <= 1) {
@@ -2471,27 +2393,6 @@ void Poll() {
       Line("DLSS-G generates on HSF's own frame pick (the %s frame the game asked for)", g_token_pick_highest.load(std::memory_order_relaxed) ? "highest" : "lowest");
     }
   }
-  // Scene-transition stall recovery: if DLSS-G stays ON with <=1 frame presented while focused and past startup settle,
-  // pulse OFF for 150 ms so DriveDlssg cleanly re-enables generation without a game restart.
-  static uint32_t s_stall_polls = 0;
-  static uint32_t s_stall_recoveries = 0;
-  static ULONGLONG s_last_recover_ms = 0;
-  const bool stalled = g_generating.load(std::memory_order_relaxed) &&
-                       !g_focus_hold.load(std::memory_order_relaxed) &&
-                       g_stall_recover_until.load(std::memory_order_relaxed) == 0 &&
-                       state.numFramesActuallyPresented <= 1 &&
-                       t - g_run.on_at >= 2000;
-  if (stalled) {
-    if (++s_stall_polls >= 3 && (s_last_recover_ms == 0 || t - s_last_recover_ms >= 6000) && s_stall_recoveries < 12) {
-      s_stall_polls = 0;
-      s_last_recover_ms = t;
-      ++s_stall_recoveries;
-      g_stall_recover_until.store(t + 150, std::memory_order_relaxed);
-      Line("DLSS-G stalled at <=1 frame presented while ON: cycling OFF->ON (%u/12)", s_stall_recoveries);
-    }
-  } else {
-    s_stall_polls = 0;
-  }
 }
 
 void SetGeneration(bool allowed, uint32_t frames) {
@@ -2503,14 +2404,28 @@ void SetFocusHold(bool hold) { g_focus_hold.store(hold, std::memory_order_relaxe
 
 namespace {
 // As TagForGeneration: by frame where the game allows it, or else as the game tags.
-sl::Result SendHudlessTag(sl::ResourceTag& tag, sl::CommandBuffer* cmd) {
+sl::Result SendOwnTag(const sl::FrameToken* frame, sl::ResourceTag& tag, sl::CommandBuffer* cmd) {
   const sl::ViewportHandle viewport(g_viewport.load(std::memory_order_relaxed));
-  const sl::FrameToken* const frame = g_last_frame.load(std::memory_order_relaxed);
   sl::Result result = sl::Result::eErrorInvalidIntegration;
   if (!g_tag_without_frame.load(std::memory_order_relaxed) && g_real_tag_for_frame != nullptr && frame != nullptr) result = g_real_tag_for_frame(*frame, viewport, &tag, 1, cmd);
   if (result == sl::Result::eErrorInvalidIntegration && g_real_set_tag != nullptr) result = g_real_set_tag(viewport, &tag, 1, cmd);
   return result;
 }
+// The frame the game is drawing: known from its evaluates or its own tags; else from its presents (frame_pick.h); else NoteTokenAsked's guess. The guess alone was one frame off
+// whenever the thread that draws asked for its token early or late, and that frame then had no HUD-free picture (Gothic 1 Remake: about one in ten, each shown again by XeMFG).
+const sl::FrameToken* FrameBeingDrawn() {
+  const sl::FrameToken* const last = g_last_frame.load(std::memory_order_relaxed);
+  const ULONGLONG now = GetTickCount64();
+  if (now - g_last_evaluate.load(std::memory_order_relaxed) <= EVALUATE_GONE_MS || now - g_last_game_vectors.load(std::memory_order_relaxed) <= EVALUATE_GONE_MS) return last;
+  uint32_t index = 0;
+  const sl::FrameToken* drawn = nullptr;
+  {
+    Lock lock;
+    drawn = static_cast<const sl::FrameToken*>(g_frame_pick.Drawn(now, &index));
+  }
+  return drawn != nullptr && SafeToken(drawn) == index ? drawn : last;  // Streamline uses its tokens again
+}
+sl::Result SendHudlessTag(sl::ResourceTag& tag, sl::CommandBuffer* cmd) { return SendOwnTag(FrameBeingDrawn(), tag, cmd); }
 void NoteHudlessResult(sl::Result result) {
   if (result == sl::Result::eOk) return;
   static std::atomic<uint32_t> s_lines{0};
@@ -2549,10 +2464,9 @@ void SetReflex(uint32_t fps_cap, bool boost) {
 namespace {
 // The game sends no constants of its own (its DLSS is off: PBZ), so DLSS-G would have none for this frame. HSF's flow is the picture's own motion, camera
 // included, so the camera itself is left as identity, as in slbring's own constants. Never while the game sends its own: two sets in one frame is a Streamline error.
-void SendOwnConstants(const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
+void SendOwnConstants(const sl::FrameToken* frame, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
   const ULONGLONG now = GetTickCount64();
   if (now - g_last_game_constants.load(std::memory_order_relaxed) <= EVALUATE_GONE_MS || g_real_constants == nullptr) return;
-  const sl::FrameToken* const frame = g_last_frame.load(std::memory_order_relaxed);
   if (frame == nullptr) return;
   // One set per frame: a second for the same frame is eErrorDuplicatedConstants (27, PBZ while loading, two presents on one token).
   std::atomic<uint32_t>& s_last_index = g_run.own_last_index;
@@ -2609,15 +2523,14 @@ void SendOwnConstants(const uint32_t extent[4], const float scale[2], bool dilat
     Line("the game sends no constants: HSF sends its own for frame %u, viewport %u%s, %s: result %d", SafeToken(frame), static_cast<uint32_t>(viewport), reset ? " (reset)" : "", lens ? "with the lens the game sent last" : "with no camera", static_cast<int>(result));
   }
 }
-}  // namespace
 
-bool TagOptical(void* command_list, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
-  InFlight in_flight;
-  if (command_list == nullptr || depth == nullptr || motion == nullptr || !g_optical.load(std::memory_order_relaxed) || g_old_streamline.load(std::memory_order_relaxed)) return false;
+// `command_list` null: the textures are left alone until the present is over (TagAtPresent).
+bool TagFrame(const sl::FrameToken* frame, void* command_list, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
+  if (depth == nullptr || motion == nullptr || !g_optical.load(std::memory_order_relaxed) || g_old_streamline.load(std::memory_order_relaxed)) return false;
   g_optical_scale_x.store(scale[0], std::memory_order_relaxed);
   g_optical_scale_y.store(scale[1], std::memory_order_relaxed);
   g_optical_dilated.store(dilated, std::memory_order_relaxed);
-  SendOwnConstants(extent, scale, dilated, depth_inverted);
+  SendOwnConstants(frame, extent, scale, dilated, depth_inverted);
   sl::Extent ext{};
   ext.left = extent[0];
   ext.top = extent[1];
@@ -2633,11 +2546,12 @@ bool TagOptical(void* command_list, void* depth, uint32_t depth_state, void* mot
   motion_resource.type = sl::ResourceType::eTex2d;
   motion_resource.native = motion;
   motion_resource.state = motion_state;
-  sl::ResourceTag tags[] = {sl::ResourceTag(&depth_resource, sl::kBufferTypeDepth, sl::eOnlyValidNow, &ext), sl::ResourceTag(&motion_resource, sl::kBufferTypeMotionVectors, sl::eOnlyValidNow, &ext)};
+  const sl::ResourceLifecycle life = command_list != nullptr ? sl::eOnlyValidNow : sl::eValidUntilPresent;
+  sl::ResourceTag tags[] = {sl::ResourceTag(&depth_resource, sl::kBufferTypeDepth, life, &ext), sl::ResourceTag(&motion_resource, sl::kBufferTypeMotionVectors, life, &ext)};
   bool ok = true;
   // One tag per call, as in TagForGeneration.
   for (sl::ResourceTag& tag : tags) {
-    const sl::Result result = SendHudlessTag(tag, static_cast<sl::CommandBuffer*>(command_list));
+    const sl::Result result = SendOwnTag(frame, tag, static_cast<sl::CommandBuffer*>(command_list));
     if (result == sl::Result::eOk) {
       g_tagged.fetch_add(1, std::memory_order_relaxed);
       g_tagged_period.fetch_add(1, std::memory_order_relaxed);
@@ -2656,13 +2570,29 @@ bool TagOptical(void* command_list, void* depth, uint32_t depth_state, void* mot
   }
   return ok;
 }
+}  // namespace
+
+bool TagOptical(void* command_list, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
+  InFlight in_flight;
+  if (command_list == nullptr) return false;
+  return TagFrame(g_last_frame.load(std::memory_order_relaxed), command_list, depth, depth_state, motion, motion_state, extent, scale, dilated, depth_inverted);
+}
+
+bool TagAtPresent(const void* token, void* depth, uint32_t depth_state, void* motion, uint32_t motion_state, const uint32_t extent[4], const float scale[2], bool dilated, bool depth_inverted) {
+  InFlight in_flight;
+  if (token == nullptr || !TagFrame(static_cast<const sl::FrameToken*>(token), nullptr, depth, depth_state, motion, motion_state, extent, scale, dilated, depth_inverted)) return false;
+  // The frame is known now, so the guess at it (NoteTokenAsked) goes back to its first choice, the render thread's, the last resort of HSF's HUD-free picture.
+  g_token_pick_highest.store(false, std::memory_order_relaxed);
+  if (g_tagged_at_present.exchange(GetTickCount64(), std::memory_order_relaxed) == 0) {
+    Lock lock;
+    Line("HSF's data now goes to DLSS-G where the game starts each present, for that very frame");
+  }
+  return true;
+}
 
 bool TagHudless(void* command_list, void* back_buffer, uint32_t width, uint32_t height) {
   InFlight in_flight;
   if (command_list == nullptr || back_buffer == nullptr || !g_generating.load(std::memory_order_relaxed)) return false;
-  const auto* token = g_last_frame.load(std::memory_order_relaxed);
-  if (g_game_ui.GameOwnsHudless(SafeToken(token), g_viewport.load(std::memory_order_relaxed), GetTickCount64()))
-    return false;
   sl::Resource resource{};
   resource.type = sl::ResourceType::eTex2d;
   resource.native = back_buffer;
@@ -2676,11 +2606,11 @@ bool TagHudless(void* command_list, void* back_buffer, uint32_t width, uint32_t 
   return result == sl::Result::eOk;
 }
 
+bool GameTagsHudless() { return GetTickCount64() - g_last_game_hudless.load(std::memory_order_relaxed) <= EVALUATE_GONE_MS; }
+
 void ClearHudless() {
   InFlight in_flight;
-  const auto* token = g_last_frame.load(std::memory_order_relaxed);
-  if (g_game_ui.GameOwnsHudless(SafeToken(token), g_viewport.load(std::memory_order_relaxed), GetTickCount64()))
-    return;
+  if (GameTagsHudless()) return;  // it would take away the game's own
   sl::ResourceTag tag(nullptr, sl::kBufferTypeHUDLessColor, sl::eValidUntilPresent);
   NoteHudlessResult(SendHudlessTag(tag, nullptr));
 }
@@ -2760,7 +2690,9 @@ void Stop(bool process_exiting) {
     g_generating.store(false);
   }
   g_drive.store(false);
+  g_keep_plugin.store(false);
   g_vectors_hook.store(nullptr, std::memory_order_release);
+  g_present_hook.store(nullptr, std::memory_order_release);
   UnwatchLoads();
   {
     Lock lock;

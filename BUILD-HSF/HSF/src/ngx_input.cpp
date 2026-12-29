@@ -28,7 +28,7 @@ namespace {
 using call::NGX_SUCCESS;
 using call::ReadFloat;
 using call::ReadUint;
-constexpr D3D12_RESOURCE_STATES READABLE = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+constexpr D3D12_RESOURCE_STATES READABLE = COPY_STATE;
 // NGX's rule for what it reads, which is the state the game's textures are in around the call.
 constexpr D3D12_RESOURCE_STATES GAME_STATE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -84,16 +84,26 @@ CreateFn g_real_create = nullptr;
 constexpr UINT CONVERT_FRAMES = 16;
 
 struct Copies {
+  ComPtr<ID3D12Device> device;  // the one the list gave: ReShade's wrapper for a wrapped list, the driver's own for a bare one
   ComPtr<ID3D12Resource> motion, depth;
   UINT64 width = 0;
   UINT height = 0;
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+  // For 32-bit depth with stencil (DepthPlaneCopies): its depth plane goes through this buffer into `depth`.
+  Microsoft::WRL::ComPtr<ID3D12Resource> plane;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT plane_layout{};
   std::unique_ptr<depthfit::Pass> convert;  // for depth that is not copied but converted (DepthConverts), with `depth` its result
+  uint64_t used = 0;  // g_serial when last recorded into
 };
 
 SRWLOCK g_lock = SRWLOCK_INIT;  // guards everything from here to the hooks
-Copies g_copies;
+// One set per device object the game's lists give. A game can make some DLSS calls on ReShade's wrapped lists and some on bare ones, and the two do not mix:
+// ReShade 6.8 takes every descriptor heap set on its list for one of its own, so a heap from the bare device ended as no heap at all, and NVIDIA's driver crashed
+// on the descriptor table after it. Two sets and not one, so nothing is made again when the calls take turns.
+Copies g_copies[2];
+constexpr uint64_t COPIES_IDLE = 600;  // frames after which a set nobody records into is let go: the game may have dropped that device
+int g_copies_last = 0;  // the set used last: a third device replaces the other one
 Frame g_frame;
 bool g_have_frame = false;
 uint64_t g_serial = 0;
@@ -125,12 +135,26 @@ DXGI_FORMAT TypedMotion(DXGI_FORMAT format) {
 }
 
 // Depth that can be copied straight to R32_FLOAT. Depth with stencil (D32_FLOAT_S8X24 and its family) is not here: a copy of its first plane into
-// R32_FLOAT came out all 0 in BLACKTAIL, so it goes through the conversion shader, which reads its depth plane as R32_FLOAT_X8X24.
+// R32_FLOAT came out all 0 in BLACKTAIL, as the two are not in one copy family. It goes through a buffer instead (DepthPlaneCopies).
 bool DepthCopies(DXGI_FORMAT format) {
   switch (format) {
     case DXGI_FORMAT_D32_FLOAT:
     case DXGI_FORMAT_R32_FLOAT:
     case DXGI_FORMAT_R32_TYPELESS:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// 32-bit depth with stencil. Its depth plane is plain 32-bit floats once in a buffer, and a buffer can be copied into R32_FLOAT. Two copies and no shader, so HSF
+// sets no descriptor heap, root signature or pipeline on the game's list. On a list that Direct3D has already refused, a heap set is dropped but the descriptor
+// table still goes to the driver, and NVIDIA's crashes there: copies do not.
+bool DepthPlaneCopies(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
       return true;
     default:
       return false;
@@ -145,9 +169,6 @@ bool DepthConverts(DXGI_FORMAT format) {
     case DXGI_FORMAT_R24G8_TYPELESS:
     case DXGI_FORMAT_D16_UNORM:
     case DXGI_FORMAT_R16_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
       return true;
     default:
       return false;
@@ -181,17 +202,32 @@ bool MakeCopies(ID3D12Device* device, const D3D12_RESOURCE_DESC& motion, const D
     desc.Height = depth.Height;
     desc.Format = DXGI_FORMAT_R32_FLOAT;
     hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, READABLE, nullptr, IID_PPV_ARGS(&out.depth));
+    if (SUCCEEDED(hr) && DepthPlaneCopies(depth.Format)) {
+      // The layout of the copy's own texture: the depth plane has the same 4 bytes a texel.
+      UINT64 bytes = 0;
+      device->GetCopyableFootprints(&desc, 0, 1, 0, &out.plane_layout, nullptr, nullptr, &bytes);
+      D3D12_RESOURCE_DESC buffer{};
+      buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      buffer.Width = bytes;
+      buffer.Height = 1;
+      buffer.DepthOrArraySize = 1;
+      buffer.MipLevels = 1;
+      buffer.SampleDesc.Count = 1;
+      buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out.plane));
+    }
   }
   if (FAILED(hr)) {
     Line("NGX: copies of %llux%u and %llux%u not made: 0x%08lx", motion.Width, motion.Height, depth.Width, depth.Height, hr);
     return false;
   }
+  out.device = device;
   out.depth_format = depth.Format;
   out.width = motion.Width;
   out.height = motion.Height;
   out.motion_format = motion.Format;
   Line("NGX: vectors %llux%u format %u, depth %llux%u format %u%s", motion.Width, motion.Height, static_cast<unsigned>(motion.Format), depth.Width, depth.Height, static_cast<unsigned>(depth.Format),
-       out.convert != nullptr ? ", converted to R32_FLOAT by a shader" : "");
+       out.convert != nullptr ? ", converted to R32_FLOAT by a shader" : out.plane != nullptr ? ", its depth plane copied through a buffer" : "");
   return true;
 }
 
@@ -219,6 +255,28 @@ void CopyOn(ID3D12GraphicsCommandList* list, ID3D12Resource* source, ID3D12Resou
   Barrier(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE, GAME_STATE);
 }
 
+// The depth plane of source, through the buffer, into the whole of copies.depth. Source goes back as it was, the buffer back to COMMON.
+void CopyPlaneOn(ID3D12GraphicsCommandList* list, ID3D12Resource* source, const Copies& copies) {
+  Barrier(list, source, GAME_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  Barrier(list, copies.plane.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION texture{}, buffer{};
+  texture.pResource = source;
+  texture.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;  // subresource 0: the depth plane
+  buffer.pResource = copies.plane.Get();
+  buffer.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  buffer.PlacedFootprint = copies.plane_layout;
+  buffer.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_TYPELESS;
+  list->CopyTextureRegion(&buffer, 0, 0, 0, &texture, nullptr);
+  Barrier(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE, GAME_STATE);
+  Barrier(list, copies.plane.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  Barrier(list, copies.depth.Get(), READABLE, D3D12_RESOURCE_STATE_COPY_DEST);
+  texture.pResource = copies.depth.Get();
+  buffer.PlacedFootprint = copies.plane_layout;
+  list->CopyTextureRegion(&texture, 0, 0, 0, &buffer, nullptr);
+  Barrier(list, copies.depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, READABLE);
+  Barrier(list, copies.plane.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+}
+
 std::atomic<const Watch*> g_watch{nullptr};
 std::atomic<CreatedFn> g_created_fn{nullptr};
 std::atomic<SkipCopiesFn> g_skip_copies{nullptr};
@@ -231,21 +289,25 @@ thread_local int t_own_calls = 0;  // OwnCall depth on this thread
 struct HandleKind {
   const void* handle;
   bool upscaler;
+  int feature;  // what CreateFeature made, or 0: a guess from its first call seen
 };
+constexpr int FEATURE_FRAME_GENERATION = 11;
 SRWLOCK g_kinds_lock = SRWLOCK_INIT;
 HandleKind g_kinds[64];
 int g_kinds_next = 0;
-void RememberKind(const void* handle, bool upscaler) {
+void RememberKind(const void* handle, bool upscaler, int feature) {
   if (handle == nullptr) return;
   AcquireSRWLockExclusive(&g_kinds_lock);
   HandleKind* slot = nullptr;
   for (HandleKind& k : g_kinds)
     if (k.handle == handle) slot = &k;
-  if (slot == nullptr) {
-    slot = &g_kinds[g_kinds_next];
+  // Frame generation is made once and used all game long, so newer features do not push it out (unless there is nothing else).
+  for (size_t tries = 0; slot == nullptr; ++tries) {
+    HandleKind& oldest = g_kinds[g_kinds_next];
     g_kinds_next = (g_kinds_next + 1) % static_cast<int>(std::size(g_kinds));
+    if (oldest.feature != FEATURE_FRAME_GENERATION || tries >= std::size(g_kinds)) slot = &oldest;
   }
-  *slot = {handle, upscaler};
+  *slot = {handle, upscaler, feature};
   ReleaseSRWLockExclusive(&g_kinds_lock);
 }
 bool IsUpscaler(const void* handle, const Parameter* parameters) {
@@ -258,7 +320,7 @@ bool IsUpscaler(const void* handle, const Parameter* parameters) {
   // Made before the hooks were in: its first call seen says. Only frame generation puts its own entries in the block.
   unsigned int enabled = 0;
   const bool upscaler = parameters == nullptr || parameters->Get("DLSSG.EnableInterp", &enabled) != NGX_SUCCESS;
-  RememberKind(handle, upscaler);
+  RememberKind(handle, upscaler, 0);
   return upscaler;
 }
 
@@ -266,7 +328,7 @@ int __cdecl HookCreate(ID3D12GraphicsCommandList* list, int feature, const Param
   if (t_own_calls > 0) {
     std::lock_guard<std::recursive_mutex> alone(g_call_mutex);
     const int result = g_real_create(list, feature, parameters, handle);
-    if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, false);
+    if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, false, feature);
     return result;
   }
   const Watch* const watch = g_watch.load(std::memory_order_acquire);
@@ -277,7 +339,7 @@ int __cdecl HookCreate(ID3D12GraphicsCommandList* list, int feature, const Param
     result = g_real_create(list, feature, parameters, handle);
   }
   const CreatedFn created = g_created_fn.load(std::memory_order_acquire);
-  if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, feature == 1 || feature == 13);  // super resolution, ray reconstruction
+  if (result == NGX_SUCCESS && handle != nullptr) RememberKind(*handle, feature == 1 || feature == 13, feature);  // super resolution, ray reconstruction
   if (created != nullptr && result == NGX_SUCCESS && handle != nullptr) created(feature, parameters, *handle);
   if (result == NGX_SUCCESS) NoteMade(feature, MADE_D3D12, _ReturnAddress());
   if (result == NGX_SUCCESS) {
@@ -353,7 +415,7 @@ bool Record(ID3D12GraphicsCommandList* list, const Parameter* parameters, Frame&
   if (motion_desc.SampleDesc.Count > 1 || depth_desc.SampleDesc.Count > 1) return false;
 
   Lock lock;
-  if (!DepthCopies(depth_desc.Format) && !DepthConverts(depth_desc.Format)) {
+  if (!DepthCopies(depth_desc.Format) && !DepthPlaneCopies(depth_desc.Format) && !DepthConverts(depth_desc.Format)) {
     if (g_refused_format != static_cast<uint32_t>(depth_desc.Format)) Line("NGX: depth format %u cannot be copied, so this game stays on flow", static_cast<unsigned>(depth_desc.Format));
     g_refused_format = static_cast<uint32_t>(depth_desc.Format);
     return false;
@@ -362,26 +424,34 @@ bool Record(ID3D12GraphicsCommandList* list, const Parameter* parameters, Frame&
   const call::DlssCall c = call::Read(parameters, g_created, static_cast<uint32_t>(motion_desc.Width), motion_desc.Height);
   if (!g_main.Take(c.Area(), ++g_calls)) return false;
 
-  if (g_copies.motion == nullptr || g_copies.width != motion_desc.Width || g_copies.height != motion_desc.Height || g_copies.motion_format != motion_desc.Format ||
-      g_copies.depth_format != depth_desc.Format || (g_copies.convert != nullptr) != Converted(depth_desc.Format) || g_copies.depth->GetDesc().Width != depth_desc.Width || g_copies.depth->GetDesc().Height != depth_desc.Height) {
-    ComPtr<ID3D12Device> device;
-    if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
+  ComPtr<ID3D12Device> device;
+  if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
+  int set = g_copies[0].device == device ? 0 : g_copies[1].device == device ? 1 : -1;
+  if (set < 0) set = g_copies[0].device == nullptr ? 0 : 1 - g_copies_last;
+  Copies& copies = g_copies[set];
+  if (copies.device != device || copies.width != motion_desc.Width || copies.height != motion_desc.Height || copies.motion_format != motion_desc.Format ||
+      copies.depth_format != depth_desc.Format || (copies.convert != nullptr) != Converted(depth_desc.Format) || (copies.plane != nullptr) != (DepthPlaneCopies(depth_desc.Format) && !Converted(depth_desc.Format)) || copies.depth->GetDesc().Width != depth_desc.Width || copies.depth->GetDesc().Height != depth_desc.Height) {
     Copies made;
     if (!MakeCopies(device.Get(), motion_desc, depth_desc, made)) return false;
-    if (g_copies.motion != nullptr) g_old.push_back({std::move(g_copies), g_serial});
-    g_copies = std::move(made);
+    if (g_copies[1 - set].device != nullptr && copies.device == nullptr) Line("NGX: the game's DLSS calls come from two device objects (ReShade's wrapper and the driver's own?): HSF keeps copies for each");
+    if (copies.motion != nullptr) g_old.push_back({std::move(copies), g_serial});
+    copies = std::move(made);
   }
+  copies.used = g_serial;
+  g_copies_last = set;
+  if (Copies& other = g_copies[1 - set]; other.device != nullptr && g_serial - other.used > COPIES_IDLE) other = {};
   while (!g_old.empty() && g_serial - g_old.front().serial > 16) g_old.erase(g_old.begin());
 
-  CopyOn(list, motion, g_copies.motion.Get());
+  CopyOn(list, motion, copies.motion.Get());
   // The game's depth is in NGX's state, which a compute shader reads. The pass sets HSF's descriptor heap and compute state on the game's list; that is
   // fine before the call, which sets its own (the DLSS guide has the game set its state again after the call).
-  if (g_copies.convert != nullptr) g_copies.convert->Record(list, static_cast<UINT>(g_serial % CONVERT_FRAMES), depth);
-  else CopyOn(list, depth, g_copies.depth.Get());
+  if (copies.convert != nullptr) copies.convert->Record(list, static_cast<UINT>(g_serial % CONVERT_FRAMES), depth);
+  else if (copies.plane != nullptr) CopyPlaneOn(list, depth, copies);
+  else CopyOn(list, depth, copies.depth.Get());
 
   Frame f;
-  f.motion = g_copies.motion.Get();
-  f.depth = g_copies.depth.Get();
+  f.motion = copies.motion.Get();
+  f.depth = copies.depth.Get();
   f.x = c.x;
   f.y = c.y;
   f.width = c.width;
@@ -426,6 +496,15 @@ bool Latest(Frame* out) {
   if (!g_have_frame) return false;
   *out = g_frame;
   return true;
+}
+
+int FeatureOf(const void* handle) {
+  int known = -1;
+  AcquireSRWLockShared(&g_kinds_lock);
+  for (const HandleKind& k : g_kinds)
+    if (handle != nullptr && k.handle == handle && k.feature != 0) known = k.feature;
+  ReleaseSRWLockShared(&g_kinds_lock);
+  return known;
 }
 
 void SetCreated(CreatedFn created) { g_created_fn.store(created, std::memory_order_release); }
@@ -745,7 +824,7 @@ void Stop(bool process_exiting) {
   Lock lock;
   g_have_frame = false;
   g_frame = {};
-  g_copies = {};
+  for (Copies& copies : g_copies) copies = {};
   g_old.clear();
 }
 

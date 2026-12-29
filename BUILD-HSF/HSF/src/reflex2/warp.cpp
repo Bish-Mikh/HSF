@@ -1491,7 +1491,7 @@ struct FgState {
 constexpr uint32_t kFgReuse = 2;
 // A HUD-less picture that differs from its frame this softly over more of the screen than this was taken before something
 // changed the colours (DLSS 5 in RenoDX): the see-through HUD is off for that mask (ps_compose, same share).
-constexpr float kWideShare = 0.15f;
+constexpr float kWideShare = 0.02f;
 // The HUD safety net needs a soft change over more of the screen than this (ps_compose, same share). A HUD's own see-through panels and glows
 // reach 3 to 19% (2026-12-20, BLACKTAIL: at 2% the net held off the HUD cut-out in nearly every picture, so the HUD moved), DLSS 5 in RenoDX
 // about 48% (AC Shadows).
@@ -4488,13 +4488,13 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
     // 6. First-person cameras: what is nearer than the limit (the hands, the weapon) stays where it is, from the warp's
     //    own depth. (After chasmlol's reflex2-framewarp-reshade, MIT.)
     if (!p.masked && !g_settings.weapon_mask && g_settings.near_exclude > 0.0f && p.depth_source != DepthSource::none &&
-        first_person()) {
+        (first_person() || p.cam.near_still > 0.0f)) {
         write_srv(base + kMaskSrv + 0, p.active_depth, kWarpDepthFormat);
         struct {
             uint32_t w, h;
             float near_o, far_o, limit;
             uint32_t pad[3];
-        } c{p.w, p.h, p.near_o, p.far_o, g_settings.near_exclude, {0, 0, 0}};
+        } c{p.w, p.h, p.near_o, p.far_o, p.cam.near_still > 0.0f ? p.cam.near_still : g_settings.near_exclude, {0, 0, 0}};
         L->SetPipelineState(g_dev.pso_near_mask.Get());
         L->SetComputeRoot32BitConstants(0, 8, &c, 0);
         L->SetComputeRootDescriptorTable(1, gpu_at(base + kMaskSrv));
@@ -4553,7 +4553,7 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
         const float fov = std::clamp(g_settings.fov, 10.0f, 170.0f) * d2r;
         c.vfov = g_settings.fov_horizontal ? 2.0f * std::atan(std::tan(fov * 0.5f) / c.aspect) : fov;
     }
-    c.pitch0 = p.cam_match && p.cam.orientation_ok ? p.cam.pitch : 0.0f;
+    c.pitch0 = p.cam_match && p.cam.orientation_ok ? p.cam.view_pitch() : 0.0f;
     // Turning around a point in front of the camera moves near things differently from far ones: only
     // with the game's depth.
     c.orbit = p.depth_source != DepthSource::none ? p.orbit : 0.0f;
@@ -4644,7 +4644,7 @@ void fg_camera(const Prep& p, CamParams& c) {
                 if (camera::continuous(pose, c.base, c.orbit) && c.base.t - pose.t <= qpc_freq() / 10) {
                     g_fg.prev = {};
                     g_fg.prev.base = pose;
-                    g_fg.prev.pitch0 = old.pitch;
+                    g_fg.prev.pitch0 = old.view_pitch();
                     g_fg.prev.vfov = c.vfov;
                     if (g_settings.use_markers)
                         hooks::frame_ref(old.index, g_fg.prev.ref_x, g_fg.prev.ref_y, g_fg.prev.ref_qpc);
