@@ -61,6 +61,13 @@ bool Holds(const std::wstring& folder, const wchar_t* file) {
 // NGX looks for the DLL only where the game's Streamline told it to as the game started: its own folder (tried with the stand-in game: next to the game's exe, or in
 // HSF_streamline, NGX answers 0xBAD0000B). So that folder when it holds DLSS files, else the loaded nvngx_dlss.dll's, unless that is NVIDIA's own store (the NVIDIA
 // App's override), else the game's.
+bool IsApexFolder(const std::wstring& folder) {
+    std::wstring low = folder;
+    for (wchar_t& ch : low) ch = static_cast<wchar_t>(towlower(ch));
+    return low.find(L"\\hsf_apex\\") != std::wstring::npos ||
+           (low.size() >= 9 && low.compare(low.size() - 9, 9, L"\\hsf_apex") == 0);
+}
+
 std::wstring DllFolder() {
     if (const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll")) {
         const std::wstring folder = FolderOf(streamline);
@@ -70,7 +77,19 @@ std::wstring DllFolder() {
         const HMODULE module = GetModuleHandleW(name);
         if (module == nullptr) continue;
         const std::wstring folder = FolderOf(module);
-        if (folder.find(L"\\NVIDIA\\NGX\\") == std::wstring::npos && folder.find(L"\\DriverStore\\") == std::wstring::npos) return folder;
+        if (folder.find(L"\\NVIDIA\\NGX\\") == std::wstring::npos &&
+            folder.find(L"\\DriverStore\\") == std::wstring::npos &&
+            !IsApexFolder(folder)) {
+            return folder;
+        }
+    }
+    if (g_ini[0] != L'\0') {
+        wchar_t ngx_path[MAX_PATH] = L"";
+        GetPrivateProfileStringW(L"HSF", L"SlNgxPath", L"", ngx_path, MAX_PATH, g_ini);
+        if (ngx_path[0] != L'\0' && _wcsnicmp(ngx_path, L"none:", 5) != 0) {
+            const std::wstring folder = ngx_path;
+            if (Holds(folder, L"nvngx_dlss.dll") || Holds(folder, L"nvngx_latewarp.dll")) return folder;
+        }
     }
     return FolderOf(nullptr);
 }

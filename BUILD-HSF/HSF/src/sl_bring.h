@@ -59,7 +59,8 @@ struct FrameFeed {
   bool ui_offscreen_invert_alpha = false; // True when cleared to alpha=1 (transmittance convention: UI alpha = 1 - a)
   ID3D12Resource* ui_alpha = nullptr; // True UI opacity at output resolution, R8_UNORM
   ID3D12Resource* ui_color = nullptr; // Premultiplied UI color, RGBA16F, when alpha-only is unavailable
-  bool ui_recomposition = false; // Enable native separation when both textures are present
+  bool ui_recomposition = false;
+  bool suppress_apex_hud = false; // Enable native separation when both textures are present
   float scale[2] = {};              // DLSS-G's mvecScale for `motion`
   bool depth_inverted = false;
   bool reset = false;

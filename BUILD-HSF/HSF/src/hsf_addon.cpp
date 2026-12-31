@@ -4106,6 +4106,12 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RES
     feed.dynamic_fps_target = dynamic_target;
     feed.view = static_cast<unsigned>(g_bring_view);
     feed.colour_space = GameColorSpace();
+    bool uplift_active = false;
+    if (GetModuleHandleW(L"gitc-uplift.addon64") != nullptr) {
+      const auto tech = runtime->find_technique("Uplift.fx", "Uplift");
+      uplift_active = (tech.handle == 0) ? true : runtime->get_technique_state(tech);
+    }
+    feed.suppress_apex_hud = g_menu_open || uplift_active;
     Microsoft::WRL::ComPtr<ID3D12Resource> keep_hudless, keep_after, keep_ui;
     if (g_sl_hud || g_hud_enabled) {
       const int b = SlhBufferOf(target.handle);

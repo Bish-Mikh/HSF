@@ -238,7 +238,6 @@ struct Session::State {
   HANDLE fence_event = nullptr;
   UINT64 fence_value = 0;
   size_t copy_slot = 0;
-
   ~State() {
     Drain();
     if (eval_fence && eval_fence_value && eval_fence->GetCompletedValue() < eval_fence_value) {
@@ -436,6 +435,12 @@ RecordOutput Session::Record(ID3D12GraphicsCommandList* list, const slbring::Fra
   reset |= s.last_frames != frames;
   s.last_frames = frames;
   auto& p = s.parameters;
+  const DXGI_FORMAT bb_fmt = entry.original->GetDesc().Format;
+  const bool is_hdr = bb_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || bb_fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+                      bb_fmt == DXGI_FORMAT_R10G10B10A2_UNORM || bb_fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
+                      feed.colour_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                      feed.colour_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+  p.Set("DLSSG.ColorBuffersHDR", is_hdr ? 1u : 0u);
   if (!s.feature) {
     const auto created = s.api->create(list, NVSDK_NGX_Feature_FrameGeneration, &p, &s.feature);
     hsflog::Writef(LOG, "CreateFeature 0x%08x, colour in/out format %u, %ux%u, scRGB %u, HDR conversion off, motion %u and depth %u at %ux%u",
@@ -478,12 +483,6 @@ RecordOutput Session::Record(ID3D12GraphicsCommandList* list, const slbring::Fra
     p.Set("DLSSG.UI", static_cast<ID3D12Resource*>(nullptr));
     p.Set("DLSSG.UIAlpha", static_cast<ID3D12Resource*>(nullptr));
   }
-  const DXGI_FORMAT bb_fmt = entry.original->GetDesc().Format;
-  const bool is_hdr = bb_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || bb_fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
-                      bb_fmt == DXGI_FORMAT_R10G10B10A2_UNORM || bb_fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
-                      feed.colour_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-                      feed.colour_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-  p.Set("DLSSG.ColorBuffersHDR", is_hdr ? 1u : 0u);
   p.Set("DLSSG.Reset", reset ? 1u : 0u);
   p.Set("DLSSG.BackbufferFrameID", s.submitted + 1);
   p.Set("DLSSG.MultiFrameCount", frames);
@@ -512,8 +511,8 @@ RecordOutput Session::Record(ID3D12GraphicsCommandList* list, const slbring::Fra
   p.Set("DLSSG.DepthSubrectHeight", render_height);
   Barrier(list, motion, motion_state, READ);
   Barrier(list, depth, READ_ANY, READ);
-  if (use_hudless) Barrier(list, hud->hudless, hud->state, READ);
-  if (use_ui) Barrier(list, hud->ui, hud->state, READ);
+  if (use_hudless) Barrier(list, hud->hudless, hud->hudless_state, READ);
+  if (use_ui) Barrier(list, hud->ui, hud->ui_state, READ);
   if (entry.disable_interp && s.bypass_zero) {
     Barrier(list, entry.disable_interp.Get(), UAV, D3D12_RESOURCE_STATE_COPY_DEST);
     list->CopyBufferRegion(entry.disable_interp.Get(), 0, s.bypass_zero.Get(), 0, 4);
@@ -532,8 +531,8 @@ RecordOutput Session::Record(ID3D12GraphicsCommandList* list, const slbring::Fra
     list->CopyBufferRegion(s.bypass_readback.Get(), static_cast<UINT64>(slot) * 256u, entry.disable_interp.Get(), 0, 4);
     Barrier(list, entry.disable_interp.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, UAV);
   }
-  if (use_ui) Barrier(list, hud->ui, READ, hud->state);
-  if (use_hudless) Barrier(list, hud->hudless, READ, hud->state);
+  if (use_ui) Barrier(list, hud->ui, READ, hud->ui_state);
+  if (use_hudless) Barrier(list, hud->hudless, READ, hud->hudless_state);
   Barrier(list, depth, READ, READ_ANY);
   Barrier(list, motion, READ, motion_state);
   s.last_slot = slot;

@@ -2265,20 +2265,37 @@ bool ensure_latewarp(ID3D12GraphicsCommandList* list, uint32_t w, uint32_t h, vo
             std::wstring exe_dir = exe_buf;
             const size_t sl = exe_dir.find_last_of(L"\\/");
             if (sl != std::wstring::npos) exe_dir.resize(sl);
-            const wchar_t* paths[2] = {folder.c_str(), exe_dir.c_str()};
+            const std::wstring sl_dir = exe_dir.empty() ? std::wstring() : (exe_dir + L"\\HSF_streamline");
+            const bool has_sl_dir = !sl_dir.empty() && GetFileAttributesW(sl_dir.c_str()) != INVALID_FILE_ATTRIBUTES;
+            const wchar_t* paths[3] = {};
+            unsigned int n_paths = 0;
+            auto add_path = [&](const std::wstring& p) {
+                if (p.empty() || n_paths >= 3) return;
+                for (unsigned int i = 0; i < n_paths; ++i) {
+                    if (_wcsicmp(paths[i], p.c_str()) == 0) return;
+                }
+                paths[n_paths++] = p.c_str();
+            };
+            add_path(folder);
+            if (has_sl_dir) add_path(sl_dir);
+            add_path(exe_dir);
             struct NgxPathListInfo { const wchar_t* const* Path; unsigned int Length; };
             struct NgxLoggingInfo { void* LoggingCallback; int MinimumLoggingLevel; bool DisableOtherLoggingSinks; };
             struct NgxFeatureCommonInfo { NgxPathListInfo PathListInfo; void* InternalData; NgxLoggingInfo LoggingInfo; };
             NgxFeatureCommonInfo ci{};
             ci.PathListInfo.Path = paths;
-            ci.PathListInfo.Length = (!exe_dir.empty() && exe_dir != folder) ? 2u : 1u;
+            ci.PathListInfo.Length = n_paths;
             int ir = 0;
             {
                 std::lock_guard<std::recursive_mutex> lock(hooks::ngx_mutex());
                 ir = api->init_ext(1, folder.c_str(), g_ngx_device.Get(), 0x0000015u, &ci);
             }
-            logf(Log::info, "Frame Warp: initialized NGX D3D12 on device %p (paths: %ls, %ls): 0x%08X",
-                 g_ngx_device.Get(), folder.c_str(), exe_dir.c_str(), unsigned(ir));
+            logf(Log::info, "Frame Warp: initialized NGX D3D12 on device %p (paths[%u]: %ls, %ls, %ls): 0x%08X",
+                 g_ngx_device.Get(), n_paths,
+                 n_paths > 0 ? paths[0] : L"",
+                 n_paths > 1 ? paths[1] : L"",
+                 n_paths > 2 ? paths[2] : L"",
+                 unsigned(ir));
             if (NVSDK_NGX_SUCCEED(ir)) r = api->create(list, kLatewarpFeature, g_lw.params, &handle);
         }
     }

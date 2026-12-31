@@ -2080,8 +2080,74 @@ ComPtr<ID3D12CommandQueue> CreateApexPresentQueue(IUnknown* render_queue_unk) {
   return rq;
 }
 
+// Initialize NVIDIA NGX D3D12 early on the real device in Apex mode (before ReShade add-ons like
+// gitc-uplift or the game lock _nvngx.dll's search paths without HSF_streamline / SlNgxPath).
+// Apex ANR FG itself does not use _nvngx.dll; this mirrors Streamline's NGX path list so Reflex 2
+// Frame Warp (nvngx_latewarp.dll) and the game's own DLSS both initialize cleanly.
+void PreInitNgxForApex(ID3D12Device* device) {
+  if (device == nullptr) return;
+  static ID3D12Device* s_last_dev = nullptr;
+  if (s_last_dev == device) return;
+  s_last_dev = device;
+
+  HMODULE ngx = GetModuleHandleW(L"_nvngx.dll");
+  if (ngx == nullptr) {
+    wchar_t folder_ngx[MAX_PATH] = L"";
+    DWORD size = sizeof(folder_ngx);
+    const LSTATUS read = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore",
+                                      L"FullPath", RRF_RT_REG_SZ, nullptr, folder_ngx, &size);
+    if (read == ERROR_SUCCESS && folder_ngx[0] != L'\0') {
+      const std::wstring dll = std::wstring(folder_ngx) + L"\\_nvngx.dll";
+      ngx = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+  }
+  if (ngx == nullptr) return;
+
+  using InitExtFn = int (*)(unsigned long long, const wchar_t*, ID3D12Device*, unsigned int, const void*);
+  const auto init_ext = reinterpret_cast<InitExtFn>(GetProcAddress(ngx, "NVSDK_NGX_D3D12_Init_Ext"));
+  if (init_ext == nullptr) return;
+
+  const std::wstring game_dlss = FindGameDlssFolder();
+  wchar_t exe_buf[MAX_PATH] = L"";
+  GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+  std::wstring exe_dir = exe_buf;
+  const size_t sl = exe_dir.find_last_of(L"\\/");
+  if (sl != std::wstring::npos) exe_dir.resize(sl);
+
+  const wchar_t* paths[3] = {};
+  unsigned int n_paths = 0;
+  auto add_path = [&](const std::wstring& dir) {
+    if (dir.empty() || n_paths >= 3) return;
+    if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    for (unsigned int i = 0; i < n_paths; ++i) {
+      if (_wcsicmp(paths[i], dir.c_str()) == 0) return;
+    }
+    paths[n_paths++] = dir.c_str();
+  };
+  add_path(g_folder);
+  add_path(game_dlss);
+  add_path(exe_dir);
+  if (n_paths == 0) return;
+
+  struct NgxPathListInfo { const wchar_t* const* Path; unsigned int Length; };
+  struct NgxLoggingInfo { void* LoggingCallback; int MinimumLoggingLevel; bool DisableOtherLoggingSinks; };
+  struct NgxFeatureCommonInfo { NgxPathListInfo PathListInfo; void* InternalData; NgxLoggingInfo LoggingInfo; };
+  NgxFeatureCommonInfo ci{};
+  ci.PathListInfo.Path = paths;
+  ci.PathListInfo.Length = n_paths;
+
+  const int ir = init_ext(1, paths[0], device, 0x0000015u, &ci);
+  Line("APEX: early NGX D3D12 init on device %p (paths[%u]: %ls, %ls, %ls): 0x%08X",
+       device, n_paths,
+       n_paths > 0 ? paths[0] : L"",
+       n_paths > 1 ? paths[1] : L"",
+       n_paths > 2 ? paths[2] : L"",
+       static_cast<unsigned>(ir));
+}
+
 void AttachApexSwapChain(IDXGISwapChain* swap_chain, IUnknown* present_queue_unk, IUnknown* render_queue_unk) {
   if (swap_chain == nullptr || present_queue_unk == nullptr) return;
+  PreInitNgxForApex(g_device);
   ID3D12CommandQueue* pq = nullptr;
   if (FAILED(present_queue_unk->QueryInterface(IID_PPV_ARGS(&pq)))) return;
   ID3D12CommandQueue* rq = nullptr;
@@ -2942,6 +3008,7 @@ bool FeedFrame(const FrameFeed& in) {
   bool alpha_only = in.ui_alpha != nullptr;
   ID3D12Resource* ui = alpha_only ? in.ui_alpha : in.ui_color;
   bool computed_ui_alpha = false;
+  bool colour_copied = false;
   if (!in.tag && in.hudless && ui == nullptr && f->ui_alpha_ready && f->ui_alpha_tex && f->colour) {
     const auto hd = in.hudless->GetDesc();
     if (hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && hd.Width == back.Width && hd.Height == back.Height && hd.SampleDesc.Count == 1 && hd.Format == back.Format) {
@@ -2971,6 +3038,7 @@ bool FeedFrame(const FrameFeed& in) {
           Barrier(list, f->colour.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
           f->colour_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
           finished_for_ui = f->colour.Get();
+          colour_copied = true;
         }
         if (f->ui_alpha_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) Barrier(list, f->ui_alpha_tex.Get(), f->ui_alpha_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         f->ui_alpha.Record(list, frame, finished_for_ui, in.hudless, f->ui_alpha_tex.Get());
@@ -3035,8 +3103,9 @@ bool FeedFrame(const FrameFeed& in) {
     if (!masking) mvec_to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     f->compose.Record(list, frame, flow, depth, composed_to, f->input_width, f->input_height, in.depth_inverted, in.scale, reset);
   }
+  const bool fg_uses_hud_tags = hud_tags && !(apex_mode && in.suppress_apex_hud);
   if (masking) {
-    if (!computed_ui_alpha && !hud_tags) {
+    if (!colour_copied && !fg_uses_hud_tags) {
       if (f->colour_state != D3D12_RESOURCE_STATE_COPY_DEST) Barrier(list, f->colour.Get(), f->colour_state, D3D12_RESOURCE_STATE_COPY_DEST);
       Barrier(list, in.back_buffer, static_cast<D3D12_RESOURCE_STATES>(in.back_buffer_state), D3D12_RESOURCE_STATE_COPY_SOURCE);
       list->CopyResource(f->colour.Get(), in.back_buffer);
@@ -3046,7 +3115,7 @@ bool FeedFrame(const FrameFeed& in) {
     }
     if (composing) Barrier(list, f->composed.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     mvec_to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    f->mask.Record(list, frame, hud_tags ? in.hudless : f->colour.Get(), composing ? f->composed.Get() : flow, f->mvec.Get(), in.scale, false);
+    f->mask.Record(list, frame, fg_uses_hud_tags ? in.hudless : f->colour.Get(), composing ? f->composed.Get() : flow, f->mvec.Get(), in.scale, false);
     if (composing) Barrier(list, f->composed.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   }
   const bool own_motion = composing || masking;
@@ -3120,14 +3189,11 @@ bool FeedFrame(const FrameFeed& in) {
         Barrier(list, f->colour.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         f->colour_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       }
-      if (hud_tags) {
+      if (hud_tags && !in.suppress_apex_hud) {
         g_apex_eval.has_hud = true;
         g_apex_eval.hud = {in.hudless, ui, alpha_only,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                            computed_ui_alpha ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : READ_ANY};
-      } else if (f->colour) {
-        // Pass clean pre-ReShade-overlay game buffer as HUDLess so Apex keeps ReShade/HSF overlay 100% sharp & un-warped.
-        g_apex_eval.has_hud = true;
-        g_apex_eval.hud = {f->colour.Get(), nullptr, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
       } else {
         g_apex_eval.has_hud = false;
         g_apex_eval.hud = {};

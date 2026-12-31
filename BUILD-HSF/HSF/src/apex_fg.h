@@ -43,7 +43,8 @@ struct HudInputs {
   ID3D12Resource* hudless = nullptr;
   ID3D12Resource* ui = nullptr;
   bool alpha_only = false;
-  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  D3D12_RESOURCE_STATES hudless_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  D3D12_RESOURCE_STATES ui_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 };
 
 class Session {

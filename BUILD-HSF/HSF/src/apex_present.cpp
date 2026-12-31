@@ -30,6 +30,7 @@ constexpr const char* LOG = "APEX";
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using GetBufferFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, REFIID, void**);
+using SetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, BOOL, IDXGIOutput*);
 using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using GetCurrentBackBufferIndexFn = UINT(STDMETHODCALLTYPE*)(IDXGISwapChain3*);
@@ -37,6 +38,7 @@ using ResizeBuffers1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UIN
 
 constexpr int SLOT_PRESENT = 8;
 constexpr int SLOT_GET_BUFFER = 9;
+constexpr int SLOT_SET_FULLSCREEN = 10;
 constexpr int SLOT_RESIZE_BUFFERS = 13;
 constexpr int SLOT_PRESENT1 = 22;
 constexpr int SLOT_GET_CURRENT_INDEX = 36;
@@ -74,6 +76,7 @@ struct Table {
   void** table = nullptr;
   PresentFn present = nullptr;
   GetBufferFn get_buffer = nullptr;
+  SetFullscreenStateFn set_fullscreen = nullptr;
   ResizeBuffersFn resize = nullptr;
   Present1Fn present1 = nullptr;
   GetCurrentBackBufferIndexFn get_current_index = nullptr;
@@ -130,6 +133,7 @@ UINT g_proxy_count = 0;
 UINT g_width = 0;
 UINT g_height = 0;
 bool g_allow_tearing = false;
+std::atomic<bool> g_fullscreen{false};
 
 // Passthrough copy resources (used only when Apex is OFF or on reset/1x frames).
 struct PassSlot {
@@ -373,7 +377,16 @@ void PacerLoop() {
       const bool mark_real = !is_gen && hsf::sub2::CapturePresentIdentity();
       if (mark_real) QueryPerformanceCounter(&qpc0);
       t_in_real_present = true;
-      const HRESULT hr = g_table.present(swap, 0, present_flags);
+      HRESULT hr = g_table.present(swap, 0, present_flags);
+      if (hr == DXGI_ERROR_INVALID_CALL && present_flags == DXGI_PRESENT_ALLOW_TEARING) {
+        g_fullscreen.store(true, std::memory_order_release);
+        hr = g_table.present(swap, 0, 0);
+        static bool logged_fs_fallback = false;
+        if (!logged_fs_fallback) {
+          logged_fs_fallback = true;
+          hsflog::Writef(LOG, "exclusive fullscreen detected: retrying paced Present without ALLOW_TEARING -> 0x%08x", static_cast<unsigned>(hr));
+        }
+      }
       t_in_real_present = false;
       if (mark_real) {
         QueryPerformanceCounter(&qpc1);
@@ -386,7 +399,11 @@ void PacerLoop() {
                                pkt.frame_id);
       }
       if (g_meter_cb && SUCCEEDED(hr)) g_meter_cb(NowMs(), !is_gen);
-      if (FAILED(hr)) break;
+      if (FAILED(hr)) {
+        static int logged_fail = 0;
+        if (logged_fail++ < 5) hsflog::Writef(LOG, "paced Present failed: 0x%08x (flags 0x%x)", static_cast<unsigned>(hr), present_flags);
+        break;
+      }
     }
   }
 
@@ -588,7 +605,8 @@ HRESULT HandlePresent(IDXGISwapChain* swap, UINT sync, UINT flags, DirectPresent
     {
       std::lock_guard<std::mutex> lock(g_pacer_mutex);
       const bool async_q = g_render_queue && g_render_queue.Get() != g_queue.Get();
-      const Packet new_pkt = {pf.session, pf.ring_slot, pf.gen_count, g_smoothed_period_ms, g_allow_tearing, frame_id, pf.eval_fence_value};
+      const bool use_tearing = g_allow_tearing && !g_fullscreen.load(std::memory_order_acquire);
+      const Packet new_pkt = {pf.session, pf.ring_slot, pf.gen_count, g_smoothed_period_ms, use_tearing, frame_id, pf.eval_fence_value};
       if (!async_q) {
         if (g_pacer_busy) {
           g_flush_current.store(true, std::memory_order_release);
@@ -684,6 +702,15 @@ UINT STDMETHODCALLTYPE HookGetCurrentBackBufferIndex(IDXGISwapChain3* swap) {
   return g_table.get_current_index(swap);
 }
 
+HRESULT STDMETHODCALLTYPE HookSetFullscreenState(IDXGISwapChain* swap, BOOL fullscreen, IDXGIOutput* target) {
+  if (swap != g_swap.load(std::memory_order_acquire)) return g_table.set_fullscreen(swap, fullscreen, target);
+  DrainPacer(true);
+  g_pending = {};
+  const HRESULT hr = g_table.set_fullscreen(swap, fullscreen, target);
+  if (SUCCEEDED(hr)) g_fullscreen.store(fullscreen != FALSE, std::memory_order_release);
+  return hr;
+}
+
 HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* swap, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) {
   if (swap != g_swap.load(std::memory_order_acquire)) return g_table.resize(swap, count, width, height, format, flags);
   DrainPacer(true);
@@ -770,12 +797,14 @@ bool Attach(IDXGISwapChain* native_swap, ID3D12CommandQueue* present_queue, Show
     if (g_table.table == nullptr) {
       g_table.present = reinterpret_cast<PresentFn>(table[SLOT_PRESENT]);
       g_table.get_buffer = reinterpret_cast<GetBufferFn>(table[SLOT_GET_BUFFER]);
+      g_table.set_fullscreen = reinterpret_cast<SetFullscreenStateFn>(table[SLOT_SET_FULLSCREEN]);
       g_table.resize = reinterpret_cast<ResizeBuffersFn>(table[SLOT_RESIZE_BUFFERS]);
       g_table.present1 = reinterpret_cast<Present1Fn>(table[SLOT_PRESENT1]);
       g_table.get_current_index = reinterpret_cast<GetCurrentBackBufferIndexFn>(table[SLOT_GET_CURRENT_INDEX]);
       g_table.resize1 = reinterpret_cast<ResizeBuffers1Fn>(table[SLOT_RESIZE_BUFFERS1]);
       const bool ok = WriteSlot(table, SLOT_PRESENT, reinterpret_cast<void*>(&HookPresent)) &&
                       WriteSlot(table, SLOT_GET_BUFFER, reinterpret_cast<void*>(&HookGetBuffer)) &&
+                      WriteSlot(table, SLOT_SET_FULLSCREEN, reinterpret_cast<void*>(&HookSetFullscreenState)) &&
                       WriteSlot(table, SLOT_RESIZE_BUFFERS, reinterpret_cast<void*>(&HookResizeBuffers)) &&
                       WriteSlot(table, SLOT_PRESENT1, reinterpret_cast<void*>(&HookPresent1)) &&
                       WriteSlot(table, SLOT_GET_CURRENT_INDEX, reinterpret_cast<void*>(&HookGetCurrentBackBufferIndex)) &&
@@ -786,6 +815,8 @@ bool Attach(IDXGISwapChain* native_swap, ID3D12CommandQueue* present_queue, Show
     }
   }
 
+  BOOL fs = FALSE;
+  if (SUCCEEDED(native_swap->GetFullscreenState(&fs, nullptr))) g_fullscreen.store(fs != FALSE, std::memory_order_release);
   g_swap.store(native_swap, std::memory_order_release);
   g_active.store(true, std::memory_order_release);
 
