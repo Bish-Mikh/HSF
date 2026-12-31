@@ -121,11 +121,40 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 // NOISE: smaller differences than this are not overlay (about 2 levels of 255). GAIN: a see-through panel differs little from what is behind it, and still
 // has to count as overlay.
+const char UI_EXTRACT_SHADER[] = R"(
+Texture2D<float4> OffscreenUi : register(t0);
+Texture2D<float4> UnusedTex : register(t1);
+RWTexture2D<float> Alpha : register(u0);
+cbuffer Constants : register(b0) { int2 Size; uint InvertAlpha; uint Pad; };
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  const int2 p = int2(id.xy);
+  if (any(p >= Size)) return;
+  uint inv_votes = 0;
+  uint std_votes = 0;
+  [unroll] for (int gy = 1; gy <= 5; ++gy) {
+    [unroll] for (int gx = 1; gx <= 5; ++gx) {
+      const float4 s = OffscreenUi.Load(int3((Size.x * gx) / 6, (Size.y * gy) / 6, 0));
+      if (max(s.r, max(s.g, s.b)) < 0.004) {
+        if (s.a > 0.99) ++inv_votes;
+        else if (s.a < 0.01) ++std_votes;
+      }
+    }
+  }
+  const bool inv = (InvertAlpha != 0) || (inv_votes > std_votes);
+  const float4 c = OffscreenUi.Load(int3(p, 0));
+  float out_a = inv ? (1.0 - c.a) : c.a;
+  if (!inv && max(c.r, max(c.g, c.b)) > 0.004 && c.a < 0.01) out_a = 1.0;
+  Alpha[p] = out_a;
+}
+)";
+
 const char UI_SHADER[] = R"(
 Texture2D<float4> Finished : register(t0);
 Texture2D<float4> Clean : register(t1);
 RWTexture2D<float> Alpha : register(u0);
-cbuffer Constants : register(b0) { int2 Size; };
+cbuffer Constants : register(b0) { int2 Size; uint Unused0; uint Unused1; };
 
 static const float NOISE = 0.007;
 static const float GAIN = 8.0;
@@ -581,8 +610,9 @@ bool UiAlpha::Init(ID3D12Device* device, DXGI_FORMAT colour_format, UINT width, 
   width_ = width;
   height_ = height;
   what = "the UI alpha shader";
-  if (FAILED(hr = MakeRoot(device, 2, 1, 2, root_))) return false;
+  if (FAILED(hr = MakeRoot(device, 2, 1, 4, root_))) return false;
   if (FAILED(hr = MakePipeline(device, UI_SHADER, sizeof(UI_SHADER) - 1, "hsf_ui_alpha", root_.Get(), pso_))) return false;
+  if (FAILED(hr = MakePipeline(device, UI_EXTRACT_SHADER, sizeof(UI_EXTRACT_SHADER) - 1, "hsf_ui_extract", root_.Get(), pso_extract_))) return false;
   const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, UI_DESCRIPTORS_PER_FRAME * FRAMES, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
   if (FAILED(hr = device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&heap_)))) return false;
   descriptor_size_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -614,8 +644,37 @@ void UiAlpha::Record(ID3D12GraphicsCommandList* list, UINT frame, ID3D12Resource
   D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap_->GetGPUDescriptorHandleForHeapStart();
   gpu.ptr += static_cast<UINT64>(frame) * UI_DESCRIPTORS_PER_FRAME * descriptor_size_;
   list->SetComputeRootDescriptorTable(0, gpu);
-  const UINT constants[2] = {width_, height_};
-  list->SetComputeRoot32BitConstants(1, 2, constants, 0);
+  const UINT constants[4] = {width_, height_, 0u, 0u};
+  list->SetComputeRoot32BitConstants(1, 4, constants, 0);
+  list->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+}
+
+void UiAlpha::RecordExtract(ID3D12GraphicsCommandList* list, UINT frame, ID3D12Resource* offscreen_ui, DXGI_FORMAT ui_format, bool invert_alpha, ID3D12Resource* alpha) {
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap_->GetCPUDescriptorHandleForHeapStart();
+  cpu.ptr += static_cast<SIZE_T>(frame) * UI_DESCRIPTORS_PER_FRAME * descriptor_size_;
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv.Texture2D.MipLevels = 1;
+  srv.Format = ui_format;
+  device_->CreateShaderResourceView(offscreen_ui, &srv, cpu);
+  cpu.ptr += descriptor_size_;
+  device_->CreateShaderResourceView(offscreen_ui, &srv, cpu);
+  cpu.ptr += descriptor_size_;
+  D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+  uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  uav.Format = DXGI_FORMAT_R8_UNORM;
+  device_->CreateUnorderedAccessView(alpha, nullptr, &uav, cpu);
+
+  ID3D12DescriptorHeap* const heaps[] = {heap_.Get()};
+  list->SetDescriptorHeaps(1, heaps);
+  list->SetComputeRootSignature(root_.Get());
+  list->SetPipelineState(pso_extract_.Get());
+  D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap_->GetGPUDescriptorHandleForHeapStart();
+  gpu.ptr += static_cast<UINT64>(frame) * UI_DESCRIPTORS_PER_FRAME * descriptor_size_;
+  list->SetComputeRootDescriptorTable(0, gpu);
+  const UINT constants[4] = {width_, height_, invert_alpha ? 1u : 0u, 0u};
+  list->SetComputeRoot32BitConstants(1, 4, constants, 0);
   list->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
 }
 

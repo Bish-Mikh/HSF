@@ -54,6 +54,9 @@ struct FrameFeed {
   ID3D12Resource* motion = nullptr;
   ID3D12Resource* depth = nullptr;  // R32_FLOAT
   ID3D12Resource* hudless = nullptr; // True pre-UI color, same dimensions and format as the back buffer
+  ID3D12Resource* hud_after = nullptr; // Post-HUD, pre-ReShade/post-mod back buffer copy (same dimensions and format as hudless)
+  ID3D12Resource* ui_offscreen = nullptr; // Game's own full-res offscreen UI layer (Pattern B: UE5 HDR / Unity HDRP / Frostbite HDR)
+  bool ui_offscreen_invert_alpha = false; // True when cleared to alpha=1 (transmittance convention: UI alpha = 1 - a)
   ID3D12Resource* ui_alpha = nullptr; // True UI opacity at output resolution, R8_UNORM
   ID3D12Resource* ui_color = nullptr; // Premultiplied UI color, RGBA16F, when alpha-only is unavailable
   bool ui_recomposition = false; // Enable native separation when both textures are present

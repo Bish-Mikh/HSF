@@ -83,6 +83,8 @@ struct Layer {
 };
 constexpr int kLayers = 8;
 Layer g_layers[kLayers];
+std::atomic<uint64_t> g_layer_read_res{0};
+std::atomic<uint64_t> g_layer_read_frame{kNever};
 
 // Trace.
 std::atomic<uint64_t> g_trace_from{kNever}, g_trace_to{0};
@@ -416,6 +418,8 @@ void watch_layer(command_list* cmd, ListState& s, uint64_t res, uint32_t before,
     }
     if (is_layer(res, frame)) {
         s.layer = res;
+        g_layer_read_res.store(res, std::memory_order_relaxed);
+        g_layer_read_frame.store(frame, std::memory_order_relaxed);
         s.read_pipeline = s.merge_pipeline = 0;  // the layer is merged after what was blended onto the picture: that was not the HUD
     } else if (format_to_typeless(d.texture.format) == format_to_typeless(format(g_bb_format.load()))) {
         s.picture = res;
@@ -427,15 +431,24 @@ void watch_layer(command_list* cmd, ListState& s, uint64_t res, uint32_t before,
 
 // After all barriers of one call, as the picture's and the layer's often come together.
 void capture_layered(command_list* cmd, ListState& s, uint64_t frame) {
-    if (!s.layer || !s.picture || s.in_pass || merge_rules(frame) || !g_warp.wants_capture(HudSource::pattern_layer)) return;
+    if (!s.picture || s.in_pass || merge_rules(frame) || !g_warp.wants_capture(HudSource::pattern_layer)) return;
+    uint64_t layer = s.layer;
+    if (!layer) {
+        // Multi-threaded DX12 engines (e.g. Frostbite) draw the picture texture and the HUD layer on separate command lists.
+        if (find_target(s.picture) < kCompositeBase) return;
+        const uint64_t lf = g_layer_read_frame.load(std::memory_order_relaxed);
+        if (lf == kNever || lf > frame || lf + 1 < frame) return;
+        layer = g_layer_read_res.load(std::memory_order_relaxed);
+        if (!layer) return;
+    }
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native());
     auto* res = reinterpret_cast<ID3D12Resource*>(s.picture);
-    if (!list || !g_warp.capture_hud_free(list, res, s.picture_state, HudSource::pattern_layer, frame, s.layer)) return;
+    if (!list || !g_warp.capture_hud_free(list, res, s.picture_state, HudSource::pattern_layer, frame, layer)) return;
     ++g_captures_layer;
     if (tracing(frame)) {
         char name[128];
         describe(name, sizeof(name), cmd->get_device(), s.picture);
-        trace_line(frame, "HUD-less copy of %s (the HUD is on a layer of its own, %llx)", name, static_cast<unsigned long long>(s.layer));
+        trace_line(frame, "HUD-less copy of %s (the HUD is on a layer of its own, %llx)", name, static_cast<unsigned long long>(layer));
     }
     s.layer = s.picture = 0;
 }
@@ -833,6 +846,10 @@ void on_destroy_resource(device*, resource res) {
             l.frame = kNever;
             l.res = 0;
         }
+    if (g_layer_read_res.load(std::memory_order_relaxed) == res.handle) {
+        g_layer_read_frame.store(kNever, std::memory_order_relaxed);
+        g_layer_read_res.store(0, std::memory_order_relaxed);
+    }
 }
 
 void on_init_swapchain(swapchain* sc) {
@@ -840,6 +857,8 @@ void on_init_swapchain(swapchain* sc) {
     if (!dev || dev->get_api() != device_api::d3d12) return;
     const uint32_t n = std::min<uint32_t>(sc->get_back_buffer_count(), kRealBuffers);
     for (int i = 0; i < kTargets; ++i) reset_target(g_targets[i], 0);
+    g_layer_read_frame.store(kNever, std::memory_order_relaxed);
+    g_layer_read_res.store(0, std::memory_order_relaxed);
     for (uint32_t i = 0; i < n; ++i) g_targets[i].res = sc->get_back_buffer(i).handle;
     if (n) {
         const resource_desc d = dev->get_resource_desc(sc->get_back_buffer(0));
@@ -854,6 +873,8 @@ void on_destroy_swapchain(swapchain* sc) {
     if (!sc || sc->get_device()->get_api() != device_api::d3d12) return;
     g_active = false;
     for (int i = 0; i < kTargets; ++i) reset_target(g_targets[i], 0);
+    g_layer_read_frame.store(kNever, std::memory_order_relaxed);
+    g_layer_read_res.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace

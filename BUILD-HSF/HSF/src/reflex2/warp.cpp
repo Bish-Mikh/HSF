@@ -557,6 +557,7 @@ struct Slot {
     uint32_t stats_pixels = 0;
     uint32_t stats_index = 0;
     bool stats_native = false;
+    bool stats_gameplay = false;
     HudSource stats_source = HudSource::none;  // where the measured frame's HUD-less picture came from
     CopyOrigin stats_origin;
     ComPtr<ID3D12Resource> held[10];          // game resources this slot's list reads (7, 8: the overlay layer and its count, 9: the picture after the effects)
@@ -3796,15 +3797,23 @@ bool begin_frame(Prep& p, WarpStatus& st) {
                     if (soft_now && std::popcount(g_soft_bits) >= 3) g_soft_until = qpc_now() + qpc_freq() / 2;
                     else if ((g_soft_bits & 0xFu) == 0) g_soft_until = 0;
                 }
+                const int fg_src = std::clamp(int(cs.stats_source), 0, kHudSources - 1);
+                if (!cs.stats_native) {
+                    if (within && g_last_coverage >= kRealHud) {
+                        if (++g_hud_proven_streak[fg_src] >= 8u) g_hud_proven[fg_src] = true;
+                    } else if (!within) {
+                        g_hud_proven_streak[fg_src] = 0u;
+                    }
+                }
                 if (!cs.stats_native && cs.stats_source != HudSource::streamline) count_origin(cs.stats_source, cs.stats_origin, within, g_last_coverage);
-                if (!cs.stats_native) judge_copy(cs.stats_source, within, g_last_coverage);
+                if (!cs.stats_native && (within || cs.stats_gameplay || g_hud_proven[fg_src])) judge_copy(cs.stats_source, within, g_last_coverage);
                 if (g_fg.by_index && g_fg.index - cs.stats_index <= kSlots) {
                     if (cs.stats_native) {
                         g_fg.menu.observe(cs.stats_index, !within);
                         g_big_ui_until = g_fg.menu.paused ? p.frame + 16 : 0;
                     } else if (!within) {
-                        // Full-screen fade-in / transition (>40% screen diff): pause warp cleanly instead of warping the HUD.
-                        g_big_ui_until = p.frame + 6;
+                        // Full-screen fade-in / transition (>40% screen diff): pause warp cleanly only for a proven HUD source.
+                        if (g_hud_proven[fg_src]) g_big_ui_until = p.frame + 6;
                     } else if (g_big_ui_until) {
                         g_big_ui_until = 0;
                     }
@@ -4462,6 +4471,14 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         s.stats_source = p.hud_source;
         s.stats_origin = f.color_origin;
         s.stats_native = native;
+        bool active_gp = false;
+        if (g_fg.on && g_fg.prev_ok && g_fg.current_ok && g_fg.prev.base.ok && g_fg.current.base.ok) {
+            const camera::Shift d = camera::step_between(g_fg.prev.base, g_fg.current.base);
+            active_gp = d.ok && (std::fabs(d.yaw) > 1e-4f || std::fabs(d.pitch) > 1e-4f);
+        } else if (!g_fg.on) {
+            active_gp = p.cam_match > 0 && p.cam.orientation_ok && !camera_ignores_mouse();
+        }
+        s.stats_gameplay = active_gp;
         s.stats_index = p.present_index;
         if (g_fg.on) {
             L->CopyBufferRegion(f.mask_count.Get(), f.mask_slot * sizeof(uint32_t), s.stats.Get(), 0, sizeof(uint32_t));

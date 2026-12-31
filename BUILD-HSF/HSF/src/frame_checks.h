@@ -196,11 +196,13 @@ class UiAlpha {
   // `finished` and `clean` must be readable as shader resources (COMMON promotes), `alpha` (R8_UNORM) in UNORDERED_ACCESS, and it stays there.
   // Leaves the list's compute state set.
   void Record(ID3D12GraphicsCommandList* list, UINT frame, ID3D12Resource* finished, ID3D12Resource* clean, ID3D12Resource* alpha);
+  void RecordExtract(ID3D12GraphicsCommandList* list, UINT frame, ID3D12Resource* offscreen_ui, DXGI_FORMAT ui_format, bool invert_alpha, ID3D12Resource* alpha);
 
  private:
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_extract_;
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
   UINT descriptor_size_ = 0;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;

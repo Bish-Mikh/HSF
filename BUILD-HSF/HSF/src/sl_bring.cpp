@@ -2945,14 +2945,36 @@ bool FeedFrame(const FrameFeed& in) {
   if (!in.tag && in.hudless && ui == nullptr && f->ui_alpha_ready && f->ui_alpha_tex && f->colour) {
     const auto hd = in.hudless->GetDesc();
     if (hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && hd.Width == back.Width && hd.Height == back.Height && hd.SampleDesc.Count == 1 && hd.Format == back.Format) {
-      if (f->colour_state != D3D12_RESOURCE_STATE_COPY_DEST) Barrier(list, f->colour.Get(), f->colour_state, D3D12_RESOURCE_STATE_COPY_DEST);
-      Barrier(list, in.back_buffer, static_cast<D3D12_RESOURCE_STATES>(in.back_buffer_state), D3D12_RESOURCE_STATE_COPY_SOURCE);
-      list->CopyResource(f->colour.Get(), in.back_buffer);
-      Barrier(list, in.back_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, static_cast<D3D12_RESOURCE_STATES>(in.back_buffer_state));
-      Barrier(list, f->colour.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      f->colour_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-      if (f->ui_alpha_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) Barrier(list, f->ui_alpha_tex.Get(), f->ui_alpha_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      f->ui_alpha.Record(list, frame, f->colour.Get(), in.hudless, f->ui_alpha_tex.Get());
+      bool extracted_offscreen_ui = false;
+      if (in.ui_offscreen) {
+        const auto od = in.ui_offscreen->GetDesc();
+        const DXGI_FORMAT ofmt = ReadableFormat(od.Format);
+        if (od.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && od.Width == hd.Width && od.Height == hd.Height && od.SampleDesc.Count == 1 && ofmt != DXGI_FORMAT_UNKNOWN) {
+          if (f->ui_alpha_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) Barrier(list, f->ui_alpha_tex.Get(), f->ui_alpha_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+          f->ui_alpha.RecordExtract(list, frame, in.ui_offscreen, ofmt, in.ui_offscreen_invert_alpha, f->ui_alpha_tex.Get());
+          extracted_offscreen_ui = true;
+        }
+      }
+      if (!extracted_offscreen_ui) {
+        ID3D12Resource* finished_for_ui = nullptr;
+        if (in.hud_after) {
+          const auto ad = in.hud_after->GetDesc();
+          if (ad.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && ad.Width == hd.Width && ad.Height == hd.Height && ad.SampleDesc.Count == 1 && ad.Format == hd.Format) {
+            finished_for_ui = in.hud_after;
+          }
+        }
+        if (!finished_for_ui) {
+          if (f->colour_state != D3D12_RESOURCE_STATE_COPY_DEST) Barrier(list, f->colour.Get(), f->colour_state, D3D12_RESOURCE_STATE_COPY_DEST);
+          Barrier(list, in.back_buffer, static_cast<D3D12_RESOURCE_STATES>(in.back_buffer_state), D3D12_RESOURCE_STATE_COPY_SOURCE);
+          list->CopyResource(f->colour.Get(), in.back_buffer);
+          Barrier(list, in.back_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, static_cast<D3D12_RESOURCE_STATES>(in.back_buffer_state));
+          Barrier(list, f->colour.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+          f->colour_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+          finished_for_ui = f->colour.Get();
+        }
+        if (f->ui_alpha_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) Barrier(list, f->ui_alpha_tex.Get(), f->ui_alpha_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        f->ui_alpha.Record(list, frame, finished_for_ui, in.hudless, f->ui_alpha_tex.Get());
+      }
       Barrier(list, f->ui_alpha_tex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       f->ui_alpha_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       ui = f->ui_alpha_tex.Get();

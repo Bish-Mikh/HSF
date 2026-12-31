@@ -1970,7 +1970,7 @@ ID3D11DeviceContext* ImmediateContext(command_list* cmd_list) {
 // If that texture holds only the HUD, or a last pass changes its colours, this picture is wrong: that shows at once by eye.
 // Every 10 s one frame's passes go to the log, so a game whose HUD is not found can be read from it.
 constexpr int SLH_BUFFERS = 8;
-constexpr uint8_t SLH_BLENDED = 1, SLH_DEPTH = 2;
+constexpr uint8_t SLH_BLENDED = 1, SLH_DEPTH = 2, SLH_INV_ALPHA = 4;
 struct SlhPass {
   uint32_t width, height, format, thread, draws, hud, unknown, first_vertices;
   int buffer;
@@ -1984,13 +1984,19 @@ struct SlhThread {
   int buffer = -1;
   bool depth = false;
   bool full = false;         // a texture of the back buffer's size and format
-  bool full_any_fmt = false; // full-res offscreen texture of any format (e.g. HDR UI layer)
+  bool full_any_fmt = false; // full-res offscreen texture with alpha channel (e.g. HDR UI layer)
   uint64_t target = 0;
   bool render_pass = false;  // inside a D3D12 render pass, where nothing may be copied
   uint32_t pass = SLH_NO_PASS;
   // The texture the HUD was just drawn into (tagged HUD-less right before that draw), copied at the list's next step for Reflex 2's HUD pair.
   command_list* after_list = nullptr;
   uint64_t after_hud = 0;
+  // Pattern B: full-res offscreen UI layer (e.g. UE5 HDR Slate BGRA8_SRGB) captured when its pass completes.
+  command_list* offscreen_ui_list = nullptr;
+  uint64_t offscreen_ui = 0;
+  bool offscreen_ui_invert = false;
+  uint32_t offscreen_ui_draws = 0;
+  uint32_t pass_ui_draws = 0;
 };
 thread_local SlhThread t_slh;
 std::atomic<bool> g_slh_on{false};
@@ -2003,7 +2009,7 @@ std::atomic<bool> g_slh_had_tag{false};       // DLSS-G holds a picture from us
 std::atomic<bool> g_slh_tagged_frame{false};  // ... from this frame
 std::atomic<uint64_t> g_slh_evaluates{0}, g_slh_found_at{0}, g_slh_batch_vertices{0}, g_slh_sample_from{0};
 std::atomic<uint32_t> g_slh_width{0}, g_slh_height{0};
-std::atomic<uint64_t> g_slh_copies_onto_back{0}, g_slh_uav_back{0}, g_slh_in_render_pass{0};
+std::atomic<uint64_t> g_slh_copies_onto_back{0}, g_slh_uav_back{0}, g_slh_rtv_back{0}, g_slh_in_render_pass{0};
 std::atomic<uint64_t> g_slh_tags{0}, g_slh_frames{0}, g_slh_found{0}, g_slh_unknown{0};
 SRWLOCK g_slh_lock = SRWLOCK_INIT;  // the watches and the sampled passes
 hsf::hud::Watch g_slh_watch[SLH_BUFFERS];
@@ -2016,44 +2022,130 @@ std::unordered_map<uint64_t, uint8_t> g_slh_pipelines;
 SRWLOCK g_slh_copy_lock = SRWLOCK_INIT;
 Microsoft::WRL::ComPtr<ID3D12Resource> g_slh_copy[SLH_BUFFERS];
 D3D12_RESOURCE_STATES g_slh_copy_state[SLH_BUFFERS] = {};
+Microsoft::WRL::ComPtr<ID3D12Resource> g_slh_after_copy[SLH_BUFFERS];
+D3D12_RESOURCE_STATES g_slh_after_state[SLH_BUFFERS] = {};
 ID3D12Device* g_slh_copy_dev = nullptr;
 UINT64 g_slh_copy_w = 0;
 UINT g_slh_copy_h = 0;
 DXGI_FORMAT g_slh_copy_fmt = DXGI_FORMAT_UNKNOWN;
 bool g_slh_back_drawn[SLH_BUFFERS] = {};
-bool g_slh_copied[SLH_BUFFERS] = {};
+std::atomic<bool> g_slh_copied[SLH_BUFFERS]{};
+bool g_slh_after_copied[SLH_BUFFERS] = {};
 std::atomic<bool> g_slh_any_back_drawn{false};
 std::atomic<bool> g_slh_offscreen_hud_seen{false};
 std::atomic<uint64_t> g_slh_pattern_b{0};
+std::atomic<uint64_t> g_slh_after_tags{0};
+// Pattern B offscreen UI layer capture pool (format-aware, never destroys in-flight GPU textures)
+constexpr int SLH_UI_SLOTS = 16;
+Microsoft::WRL::ComPtr<ID3D12Resource> g_slh_ui_copy[SLH_UI_SLOTS];
+D3D12_RESOURCE_STATES g_slh_ui_state[SLH_UI_SLOTS] = {};
+DXGI_FORMAT g_slh_ui_slot_fmt[SLH_UI_SLOTS] = {};
+uint64_t g_slh_ui_slot_frame[SLH_UI_SLOTS] = {};
+ID3D12Device* g_slh_ui_dev = nullptr;
+UINT64 g_slh_ui_w = 0;
+UINT g_slh_ui_h = 0;
+int g_slh_latest_ui_slot = -1;
+bool g_slh_latest_ui_invert = false;
+uint32_t g_slh_latest_ui_draws = 0;
+uint64_t g_slh_latest_ui_src = 0;
+int g_slh_back_ui_slot[SLH_BUFFERS] = {-1, -1, -1, -1, -1, -1, -1, -1};
+bool g_slh_back_ui_invert[SLH_BUFFERS] = {};
+std::atomic<uint64_t> g_slh_ui_tags{0};
+struct SlhRetired {
+  Microsoft::WRL::ComPtr<ID3D12Resource> res;
+  uint64_t retire_frame;
+};
+std::vector<SlhRetired> g_slh_retire;
+void SlhRetireLocked(Microsoft::WRL::ComPtr<ID3D12Resource>& res) {
+  if (!res) return;
+  g_slh_retire.push_back({std::move(res), g_slh_frames.load(std::memory_order_relaxed) + 16});
+}
+void SlhDrainRetiredLocked() {
+  const uint64_t now = g_slh_frames.load(std::memory_order_relaxed);
+  size_t w = 0;
+  for (size_t i = 0; i < g_slh_retire.size(); ++i) {
+    if (now >= g_slh_retire[i].retire_frame) continue;
+    if (w != i) g_slh_retire[w] = std::move(g_slh_retire[i]);
+    ++w;
+  }
+  g_slh_retire.resize(w);
+}
+SRWLOCK g_slh_clear_lock = SRWLOCK_INIT;
+std::unordered_map<uint64_t, bool> g_slh_rtv_invert_alpha;
+bool SlhHasAlphaChannel(uint32_t dxgi_fmt) {
+  switch (static_cast<DXGI_FORMAT>(dxgi_fmt)) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+      return true;
+    default:
+      return false;
+  }
+}
 void SlhReleaseCopies() {
   AcquireSRWLockExclusive(&g_slh_copy_lock);
   for (int i = 0; i < SLH_BUFFERS; ++i) {
     g_slh_copy[i].Reset();
     g_slh_copy_state[i] = D3D12_RESOURCE_STATE_COMMON;
-    g_slh_copied[i] = false;
-    g_slh_back_drawn[i] = false;
+    g_slh_after_copy[i].Reset();
+    g_slh_after_state[i] = D3D12_RESOURCE_STATE_COMMON;
+    g_slh_copied[i].store(false, std::memory_order_relaxed);
+    g_slh_after_copied[i] = false;
+    g_slh_back_ui_slot[i] = -1;
+    g_slh_back_ui_invert[i] = false;
   }
+  for (int i = 0; i < SLH_UI_SLOTS; ++i) {
+    g_slh_ui_copy[i].Reset();
+    g_slh_ui_state[i] = D3D12_RESOURCE_STATE_COMMON;
+    g_slh_ui_slot_fmt[i] = DXGI_FORMAT_UNKNOWN;
+    g_slh_ui_slot_frame[i] = 0;
+  }
+  g_slh_retire.clear();
   g_slh_copy_dev = nullptr;
   g_slh_copy_w = 0;
   g_slh_copy_h = 0;
   g_slh_copy_fmt = DXGI_FORMAT_UNKNOWN;
+  g_slh_ui_dev = nullptr;
+  g_slh_ui_w = 0;
+  g_slh_ui_h = 0;
+  g_slh_latest_ui_slot = -1;
+  g_slh_latest_ui_invert = false;
+  g_slh_latest_ui_draws = 0;
+  g_slh_latest_ui_src = 0;
   ReleaseSRWLockExclusive(&g_slh_copy_lock);
+  AcquireSRWLockExclusive(&g_slh_lock);
+  for (int i = 0; i < SLH_BUFFERS; ++i) g_slh_back_drawn[i] = false;
+  ReleaseSRWLockExclusive(&g_slh_lock);
+  AcquireSRWLockExclusive(&g_slh_clear_lock);
+  g_slh_rtv_invert_alpha.clear();
+  ReleaseSRWLockExclusive(&g_slh_clear_lock);
 }
 bool SlhCopyBackBuffer(command_list* cmd_list, int buf_idx, uint64_t target_handle) {
   if (buf_idx < 0 || buf_idx >= SLH_BUFFERS || target_handle == 0 || cmd_list == nullptr) return false;
   auto* cl = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   auto* src = reinterpret_cast<ID3D12Resource*>(target_handle);
-  if (cl == nullptr || src == nullptr) return false;
+  if (cl == nullptr || src == nullptr || cl->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
   Microsoft::WRL::ComPtr<ID3D12Device> dev;
   if (FAILED(src->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return false;
   const D3D12_RESOURCE_DESC sdesc = src->GetDesc();
-  if (sdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sdesc.SampleDesc.Count != 1) return false;
+  if (sdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sdesc.SampleDesc.Count != 1 || sdesc.MipLevels != 1 || sdesc.DepthOrArraySize != 1) return false;
   AcquireSRWLockExclusive(&g_slh_copy_lock);
   if (g_slh_copy_dev != dev.Get() || g_slh_copy_w != sdesc.Width || g_slh_copy_h != sdesc.Height || g_slh_copy_fmt != sdesc.Format) {
     for (int i = 0; i < SLH_BUFFERS; ++i) {
-      g_slh_copy[i].Reset();
+      SlhRetireLocked(g_slh_copy[i]);
       g_slh_copy_state[i] = D3D12_RESOURCE_STATE_COMMON;
-      g_slh_copied[i] = false;
+      SlhRetireLocked(g_slh_after_copy[i]);
+      g_slh_after_state[i] = D3D12_RESOURCE_STATE_COMMON;
+      g_slh_copied[i].store(false, std::memory_order_relaxed);
+      g_slh_after_copied[i] = false;
     }
     g_slh_copy_dev = dev.Get();
     g_slh_copy_w = sdesc.Width;
@@ -2095,9 +2187,203 @@ bool SlhCopyBackBuffer(command_list* cmd_list, int buf_idx, uint64_t target_hand
   post[1].Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
   cl->ResourceBarrier(2, post);
   g_slh_copy_state[buf_idx] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  g_slh_copied[buf_idx] = true;
+  g_slh_copied[buf_idx].store(true, std::memory_order_relaxed);
+  g_slh_after_copied[buf_idx] = false;
   ReleaseSRWLockExclusive(&g_slh_copy_lock);
   return true;
+}
+bool SlhCopyAfterHud(command_list* cmd_list, int buf_idx, uint64_t target_handle, D3D12_RESOURCE_STATES cur_state) {
+  if (buf_idx < 0 || buf_idx >= SLH_BUFFERS || target_handle == 0 || cmd_list == nullptr) return false;
+  auto* cl = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
+  auto* src = reinterpret_cast<ID3D12Resource*>(target_handle);
+  if (cl == nullptr || src == nullptr || cl->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+  Microsoft::WRL::ComPtr<ID3D12Device> dev;
+  if (FAILED(src->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return false;
+  const D3D12_RESOURCE_DESC sdesc = src->GetDesc();
+  if (sdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sdesc.SampleDesc.Count != 1 || sdesc.MipLevels != 1 || sdesc.DepthOrArraySize != 1) return false;
+  AcquireSRWLockExclusive(&g_slh_copy_lock);
+  if (!g_slh_copied[buf_idx].load(std::memory_order_relaxed) || g_slh_copy_dev != dev.Get() || g_slh_copy_w != sdesc.Width || g_slh_copy_h != sdesc.Height || g_slh_copy_fmt != sdesc.Format) {
+    ReleaseSRWLockExclusive(&g_slh_copy_lock);
+    return false;
+  }
+  if (!g_slh_after_copy[buf_idx]) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d = sdesc;
+    d.MipLevels = 1;
+    d.DepthOrArraySize = 1;
+    d.Flags = D3D12_RESOURCE_FLAG_NONE;
+    d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    d.Alignment = 0;
+    if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slh_after_copy[buf_idx])))) {
+      ReleaseSRWLockExclusive(&g_slh_copy_lock);
+      return false;
+    }
+    g_slh_after_state[buf_idx] = D3D12_RESOURCE_STATE_COMMON;
+  }
+  ID3D12Resource* dst = g_slh_after_copy[buf_idx].Get();
+  D3D12_RESOURCE_BARRIER pre[2]{};
+  UINT npre = 0;
+  if (cur_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+    pre[npre].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    pre[npre].Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, cur_state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    ++npre;
+  }
+  if (g_slh_after_state[buf_idx] != D3D12_RESOURCE_STATE_COPY_DEST) {
+    pre[npre].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    pre[npre].Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, g_slh_after_state[buf_idx], D3D12_RESOURCE_STATE_COPY_DEST};
+    ++npre;
+  }
+  if (npre) cl->ResourceBarrier(npre, pre);
+  cl->CopyResource(dst, src);
+  D3D12_RESOURCE_BARRIER post[2]{};
+  UINT npost = 0;
+  if (cur_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+    post[npost].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    post[npost].Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, cur_state};
+    ++npost;
+  }
+  post[npost].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  post[npost].Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+  ++npost;
+  cl->ResourceBarrier(npost, post);
+  g_slh_after_state[buf_idx] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  g_slh_after_copied[buf_idx] = true;
+  ReleaseSRWLockExclusive(&g_slh_copy_lock);
+  g_slh_after_tags.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+bool SlhCopyOffscreenUi(command_list* cmd_list, uint64_t target_handle, D3D12_RESOURCE_STATES cur_state, bool pipe_invert, uint32_t draws) {
+  if (!g_sl_bring || target_handle == 0 || cmd_list == nullptr) return false;
+  auto* cl = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
+  auto* src = reinterpret_cast<ID3D12Resource*>(target_handle);
+  if (cl == nullptr || src == nullptr || cl->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+  Microsoft::WRL::ComPtr<ID3D12Device> dev;
+  if (FAILED(src->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return false;
+  const D3D12_RESOURCE_DESC sdesc = src->GetDesc();
+  if (sdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sdesc.SampleDesc.Count != 1 || sdesc.MipLevels != 1 || sdesc.DepthOrArraySize != 1 || !SlhHasAlphaChannel(static_cast<uint32_t>(sdesc.Format))) return false;
+  bool invert_alpha = pipe_invert;
+  AcquireSRWLockShared(&g_slh_clear_lock);
+  const auto it = g_slh_rtv_invert_alpha.find(target_handle);
+  if (it != g_slh_rtv_invert_alpha.end()) invert_alpha = invert_alpha || it->second;
+  ReleaseSRWLockShared(&g_slh_clear_lock);
+  AcquireSRWLockExclusive(&g_slh_copy_lock);
+  if (g_slh_latest_ui_slot >= 0 && target_handle != g_slh_latest_ui_src && draws < g_slh_latest_ui_draws) {
+    ReleaseSRWLockExclusive(&g_slh_copy_lock);
+    return false;
+  }
+  if (g_slh_ui_dev != dev.Get() || g_slh_ui_w != sdesc.Width || g_slh_ui_h != sdesc.Height) {
+    for (int i = 0; i < SLH_UI_SLOTS; ++i) {
+      SlhRetireLocked(g_slh_ui_copy[i]);
+      g_slh_ui_state[i] = D3D12_RESOURCE_STATE_COMMON;
+      g_slh_ui_slot_fmt[i] = DXGI_FORMAT_UNKNOWN;
+      g_slh_ui_slot_frame[i] = 0;
+    }
+    for (int i = 0; i < SLH_BUFFERS; ++i) g_slh_back_ui_slot[i] = -1;
+    g_slh_ui_dev = dev.Get();
+    g_slh_ui_w = sdesc.Width;
+    g_slh_ui_h = sdesc.Height;
+    g_slh_latest_ui_slot = -1;
+    g_slh_latest_ui_draws = 0;
+    g_slh_latest_ui_src = 0;
+  }
+  const uint64_t cur_frame = g_slh_frames.load(std::memory_order_relaxed);
+  int slot = -1;
+  uint64_t best_frame = UINT64_MAX;
+  // 1) Reuse oldest slot with matching format that is at least 4 frames old (safe from in-flight GPU work).
+  for (int i = 0; i < SLH_UI_SLOTS; ++i) {
+    if (g_slh_ui_copy[i] && g_slh_ui_slot_fmt[i] == sdesc.Format && cur_frame >= g_slh_ui_slot_frame[i] + 4 && g_slh_ui_slot_frame[i] < best_frame) {
+      best_frame = g_slh_ui_slot_frame[i];
+      slot = i;
+    }
+  }
+  // 2) Otherwise take an empty slot.
+  if (slot < 0) {
+    for (int i = 0; i < SLH_UI_SLOTS; ++i) {
+      if (!g_slh_ui_copy[i]) { slot = i; break; }
+    }
+  }
+  // 3) Otherwise reuse the globally oldest slot (retiring its old texture safely if format differs).
+  if (slot < 0) {
+    best_frame = UINT64_MAX;
+    for (int i = 0; i < SLH_UI_SLOTS; ++i) {
+      if (g_slh_ui_slot_frame[i] < best_frame) {
+        best_frame = g_slh_ui_slot_frame[i];
+        slot = i;
+      }
+    }
+    if (g_slh_ui_slot_fmt[slot] != sdesc.Format) {
+      SlhRetireLocked(g_slh_ui_copy[slot]);
+      g_slh_ui_state[slot] = D3D12_RESOURCE_STATE_COMMON;
+      g_slh_ui_slot_fmt[slot] = DXGI_FORMAT_UNKNOWN;
+    }
+  }
+  if (!g_slh_ui_copy[slot]) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d = sdesc;
+    d.MipLevels = 1;
+    d.DepthOrArraySize = 1;
+    d.Flags = D3D12_RESOURCE_FLAG_NONE;
+    d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    d.Alignment = 0;
+    if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slh_ui_copy[slot])))) {
+      ReleaseSRWLockExclusive(&g_slh_copy_lock);
+      return false;
+    }
+    g_slh_ui_state[slot] = D3D12_RESOURCE_STATE_COMMON;
+    g_slh_ui_slot_fmt[slot] = sdesc.Format;
+  }
+  g_slh_ui_slot_frame[slot] = cur_frame;
+  ID3D12Resource* dst = g_slh_ui_copy[slot].Get();
+  D3D12_RESOURCE_BARRIER pre[2]{};
+  UINT npre = 0;
+  if (cur_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+    pre[npre].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    pre[npre].Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, cur_state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    ++npre;
+  }
+  if (g_slh_ui_state[slot] != D3D12_RESOURCE_STATE_COPY_DEST) {
+    pre[npre].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    pre[npre].Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, g_slh_ui_state[slot], D3D12_RESOURCE_STATE_COPY_DEST};
+    ++npre;
+  }
+  if (npre) cl->ResourceBarrier(npre, pre);
+  cl->CopyResource(dst, src);
+  D3D12_RESOURCE_BARRIER post[2]{};
+  UINT npost = 0;
+  if (cur_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+    post[npost].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    post[npost].Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, cur_state};
+    ++npost;
+  }
+  post[npost].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  post[npost].Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+  ++npost;
+  cl->ResourceBarrier(npost, post);
+  g_slh_ui_state[slot] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  g_slh_latest_ui_slot = slot;
+  g_slh_latest_ui_invert = invert_alpha;
+  g_slh_latest_ui_draws = (target_handle == g_slh_latest_ui_src) ? (g_slh_latest_ui_draws + draws) : draws;
+  g_slh_latest_ui_src = target_handle;
+  ReleaseSRWLockExclusive(&g_slh_copy_lock);
+  g_slh_ui_tags.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+void SlhFinishOffscreenUi(command_list* cmd_list, uint32_t d3d12_state) {
+  SlhThread& t = t_slh;
+  if (t.offscreen_ui == 0 || t.offscreen_ui_list != cmd_list) return;
+  const uint64_t texture = t.offscreen_ui;
+  const bool pipe_invert = t.offscreen_ui_invert;
+  const uint32_t draws = t.offscreen_ui_draws;
+  t.offscreen_ui = 0;
+  t.offscreen_ui_list = nullptr;
+  t.offscreen_ui_invert = false;
+  t.offscreen_ui_draws = 0;
+  if (cmd_list->get_device()->get_api() != device_api::d3d12) return;
+  SlhCopyOffscreenUi(cmd_list, texture, static_cast<D3D12_RESOURCE_STATES>(d3d12_state), pipe_invert, draws);
 }
 
 int SlhBufferOf(uint64_t handle) {
@@ -2116,18 +2402,30 @@ void SlhAfterHud(command_list* cmd_list, uint32_t d3d12_state) {
   t.after_hud = 0;
   t.after_list = nullptr;
   if (cmd_list->get_device()->get_api() != device_api::d3d12) return;
-  hsf::reflex2::CaptureWithHud(reinterpret_cast<void*>(cmd_list->get_native()), texture, d3d12_state, g_slh_width.load(std::memory_order_relaxed), g_slh_height.load(std::memory_order_relaxed));
+  if (g_sl_bring) {
+    const int b = SlhBufferOf(texture);
+    if (b >= 0) SlhCopyAfterHud(cmd_list, b, texture, static_cast<D3D12_RESOURCE_STATES>(d3d12_state));
+  }
+  if (g_reflex2)
+    hsf::reflex2::CaptureWithHud(reinterpret_cast<void*>(cmd_list->get_native()), texture, d3d12_state, g_slh_width.load(std::memory_order_relaxed), g_slh_height.load(std::memory_order_relaxed));
 }
 
-void SlhTarget(command_list* cmd_list, resource_view rtv, bool depth) {
+void SlhTarget(command_list* cmd_list, resource_view rtv, bool depth, bool in_render_pass = false) {
   SlhThread& t = t_slh;
   // Still bound as a render target since the HUD draw: nothing has moved it to another state.
-  if (t.after_hud != 0 && t.after_list == cmd_list && !t.render_pass) SlhAfterHud(cmd_list, 0x4 /* D3D12_RESOURCE_STATE_RENDER_TARGET */);
+  if (t.after_hud != 0 && t.after_list == cmd_list && !t.render_pass && !in_render_pass) SlhAfterHud(cmd_list, 0x4 /* D3D12_RESOURCE_STATE_RENDER_TARGET */);
   if (t.after_list != cmd_list) t.after_hud = 0;
+  if (t.offscreen_ui != 0 && t.offscreen_ui_list == cmd_list && !t.render_pass && !in_render_pass) SlhFinishOffscreenUi(cmd_list, 0x4 /* D3D12_RESOURCE_STATE_RENDER_TARGET */);
+  if (t.offscreen_ui_list != cmd_list) {
+    t.offscreen_ui = 0;
+    t.offscreen_ui_invert = false;
+    t.offscreen_ui_draws = 0;
+  }
   t.list = cmd_list;
   t.depth = depth;
   t.render_pass = false;
   t.pass = SLH_NO_PASS;
+  t.pass_ui_draws = 0;
   device* const dev = cmd_list->get_device();
   const resource target = rtv.handle != 0 ? dev->get_resource_from_view(rtv) : resource{0};
   t.buffer = SlhBufferOf(target.handle);
@@ -2137,8 +2435,8 @@ void SlhTarget(command_list* cmd_list, resource_view rtv, bool depth) {
   resource_desc desc{};
   if (target.handle != 0) {
     desc = dev->get_resource_desc(target);
-    const bool same_size = t.buffer < 0 && desc.texture.width == g_slh_width.load(std::memory_order_relaxed) && desc.texture.height == g_slh_height.load(std::memory_order_relaxed);
-    t.full_any_fmt = same_size;
+    const bool same_size = t.buffer < 0 && desc.texture.width == g_slh_width.load(std::memory_order_relaxed) && desc.texture.height == g_slh_height.load(std::memory_order_relaxed) && desc.texture.levels == 1 && desc.texture.depth_or_layers == 1 && desc.texture.samples == 1;
+    t.full_any_fmt = same_size && SlhHasAlphaChannel(static_cast<uint32_t>(desc.texture.format));
     t.full = same_size && static_cast<uint32_t>(desc.texture.format) == g_slh_format.load(std::memory_order_relaxed);
   }
   if (g_slh_sampling.load(std::memory_order_relaxed)) {
@@ -2163,18 +2461,29 @@ void SlhTarget(command_list* cmd_list, resource_view rtv, bool depth) {
 void SlhDraw(command_list* cmd_list, uint32_t vertices) {
   SlhThread& t = t_slh;
   if (t.list != cmd_list || (t.buffer < 0 && !t.full && !t.full_any_fmt && t.pass == SLH_NO_PASS)) return;
-  bool known = false, blended = false, depth_test = t.depth;
+  bool known = false, blended = false, inv_alpha = false, depth_test = t.depth;
   AcquireSRWLockShared(&g_slh_pipe_lock);
   const auto found = g_slh_pipelines.find(t.pipeline);
   if (found != g_slh_pipelines.end()) {
     known = true;
     blended = (found->second & SLH_BLENDED) != 0;
+    inv_alpha = (found->second & SLH_INV_ALPHA) != 0;
     depth_test = t.depth && (found->second & SLH_DEPTH) != 0;
   }
   ReleaseSRWLockShared(&g_slh_pipe_lock);
-  // Pattern B: full-res offscreen UI layer rendered AFTER 3D was written to BACK (e.g. UE5 HDR, Unity HDRP, Frostbite HDR)
+  // Pattern B: full-res alpha-channel offscreen UI layer rendered AFTER 3D was written to BACK (e.g. UE5 HDR, Unity HDRP, Frostbite HDR).
+  // Reject single 3-vertex fullscreen post-process triangles (bloom/vignette): real UI passes draw quads (>3 vertices) or multiple HUD elements.
   if (t.full_any_fmt && blended && !depth_test && g_slh_any_back_drawn.load(std::memory_order_relaxed)) {
-    g_slh_offscreen_hud_seen.store(true, std::memory_order_relaxed);
+    ++t.pass_ui_draws;
+    if (vertices > 3 || t.pass_ui_draws >= 2) {
+      g_slh_offscreen_hud_seen.store(true, std::memory_order_relaxed);
+      if (g_sl_bring && t.target != 0 && (g_slh_rtv_back.load(std::memory_order_relaxed) > 0 || g_slh_evaluates.load(std::memory_order_relaxed) <= 300)) {
+        t.offscreen_ui_list = cmd_list;
+        t.offscreen_ui = t.target;
+        t.offscreen_ui_draws = t.pass_ui_draws;
+        if (inv_alpha) t.offscreen_ui_invert = true;
+      }
+    }
   }
   bool copy = false;
   bool is_pattern_b = false;
@@ -2187,13 +2496,14 @@ void SlhDraw(command_list* cmd_list, uint32_t vertices) {
     if (!known) ++pass.unknown;
   }
   if (t.buffer >= 0) {
-    if (g_slh_back_drawn[t.buffer] && g_slh_offscreen_hud_seen.load(std::memory_order_relaxed) && !g_slh_copied[t.buffer]) {
+    if (g_sl_bring && g_slh_back_drawn[t.buffer] && g_slh_offscreen_hud_seen.load(std::memory_order_relaxed) && !g_slh_copied[t.buffer].load(std::memory_order_relaxed)) {
       copy = true;
       is_pattern_b = true;
     } else {
       copy = g_slh_watch[t.buffer].Draw(blended, depth_test, vertices);
     }
     g_slh_back_drawn[t.buffer] = true;
+    g_slh_rtv_back.fetch_add(1, std::memory_order_relaxed);
     g_slh_any_back_drawn.store(true, std::memory_order_relaxed);
   }
   ReleaseSRWLockExclusive(&g_slh_lock);
@@ -2213,6 +2523,14 @@ void SlhDraw(command_list* cmd_list, uint32_t vertices) {
     if (g_slh_tagging.load(std::memory_order_relaxed) && t.buffer >= 0 && SlhCopyBackBuffer(cmd_list, t.buffer, t.target)) {
       g_slh_tags.fetch_add(1, std::memory_order_relaxed);
       g_slh_tagged_frame.store(true, std::memory_order_relaxed);
+      t.after_list = cmd_list;
+      t.after_hud = t.target;
+      if (is_pattern_b) {
+        AcquireSRWLockExclusive(&g_slh_copy_lock);
+        g_slh_back_ui_slot[t.buffer] = g_slh_latest_ui_slot;
+        g_slh_back_ui_invert[t.buffer] = g_slh_latest_ui_invert;
+        ReleaseSRWLockExclusive(&g_slh_copy_lock);
+      }
     }
   } else if (g_slh_tagging.load(std::memory_order_relaxed) && hsf::slgame::TagHudless(reinterpret_cast<void*>(cmd_list->get_native()), reinterpret_cast<void*>(t.target), g_slh_width.load(std::memory_order_relaxed), g_slh_height.load(std::memory_order_relaxed))) {
     g_slh_tags.fetch_add(1, std::memory_order_relaxed);
@@ -2229,7 +2547,11 @@ void OnSlhInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_
   uint8_t flags = SLH_DEPTH;  // no depth state means the default, which tests
   for (uint32_t i = 0; i < count; ++i) {
     if (subobjects[i].type == pipeline_subobject_type::blend_state && subobjects[i].data != nullptr) {
-      if (static_cast<const blend_desc*>(subobjects[i].data)->blend_enable[0]) flags |= SLH_BLENDED;
+      const auto* bd = static_cast<const blend_desc*>(subobjects[i].data);
+      if (bd->blend_enable[0]) {
+        flags |= SLH_BLENDED;
+        if (bd->source_alpha_blend_factor[0] == blend_factor::zero && bd->dest_alpha_blend_factor[0] == blend_factor::one_minus_source_alpha) flags |= SLH_INV_ALPHA;
+      }
     } else if (subobjects[i].type == pipeline_subobject_type::depth_stencil_state && subobjects[i].data != nullptr) {
       if (!static_cast<const depth_stencil_desc*>(subobjects[i].data)->depth_enable) flags = static_cast<uint8_t>(flags & ~SLH_DEPTH);
     }
@@ -2255,7 +2577,7 @@ void OnSlhBindPipeline(command_list* cmd_list, pipeline_stage, pipeline bound) {
 void OnSlhRenderPass(command_list* cmd_list, uint32_t count, const render_pass_render_target_desc* rts, const render_pass_depth_stencil_desc* ds) {
   if (!g_slh_on.load(std::memory_order_relaxed)) return;
   const uint64_t pipeline = t_slh.list == cmd_list ? t_slh.pipeline : 0;
-  SlhTarget(cmd_list, count != 0 && rts != nullptr ? rts[0].view : resource_view{0}, ds != nullptr && ds->view.handle != 0);
+  SlhTarget(cmd_list, count != 0 && rts != nullptr ? rts[0].view : resource_view{0}, ds != nullptr && ds->view.handle != 0, true);
   t_slh.pipeline = pipeline;
   t_slh.render_pass = true;
 }
@@ -2265,6 +2587,7 @@ void SlhCopy(resource dest) {
   const int b = SlhBufferOf(dest.handle);
   if (b >= 0) {
     g_slh_copies_onto_back.fetch_add(1, std::memory_order_relaxed);
+    g_slh_rtv_back.fetch_add(1, std::memory_order_relaxed);
     AcquireSRWLockExclusive(&g_slh_lock);
     g_slh_back_drawn[b] = true;
     ReleaseSRWLockExclusive(&g_slh_lock);
@@ -2290,8 +2613,22 @@ void OnSlhBarrier(command_list* cmd_list, uint32_t count, const resource* resour
         const uint32_t state = static_cast<uint32_t>(new_states[i]);
         const bool plain = state != 0 && (state & ~0xFFFu) == 0;  // shader/copy/render-target states only
         if (plain) SlhAfterHud(cmd_list, state);
+        else if (g_sl_bring && (new_states[i] == resource_usage::present || new_states[i] == resource_usage::general || state == 0))
+          SlhAfterHud(cmd_list, 0 /* D3D12_RESOURCE_STATE_PRESENT */);
         t.after_hud = 0;
         t.after_list = nullptr;
+        break;
+      }
+  if (t.offscreen_ui != 0 && t.offscreen_ui_list == cmd_list)
+    for (uint32_t i = 0; i < count; ++i)
+      if (resources[i].handle == t.offscreen_ui) {
+        const uint32_t state = static_cast<uint32_t>(new_states[i]);
+        const bool plain = state != 0 && (state & ~0xFFFu) == 0;
+        if (plain) SlhFinishOffscreenUi(cmd_list, state);
+        t.offscreen_ui = 0;
+        t.offscreen_ui_list = nullptr;
+        t.offscreen_ui_invert = false;
+        t.offscreen_ui_draws = 0;
         break;
       }
   for (uint32_t i = 0; i < count; ++i) {
@@ -2308,10 +2645,22 @@ void OnSlhBarrier(command_list* cmd_list, uint32_t count, const resource* resour
   }
 }
 
+bool OnSlhClearRtv(command_list* cmd_list, resource_view rtv, const float color[4], uint32_t, const rect*) {
+  if (!g_slh_on.load(std::memory_order_relaxed) || !g_sl_bring || rtv.handle == 0 || color == nullptr) return false;
+  const resource res = cmd_list->get_device()->get_resource_from_view(rtv);
+  if (res.handle != 0) {
+    AcquireSRWLockExclusive(&g_slh_clear_lock);
+    if (g_slh_rtv_invert_alpha.size() > 512) g_slh_rtv_invert_alpha.clear();
+    g_slh_rtv_invert_alpha[res.handle] = (color[3] > 0.5f);
+    ReleaseSRWLockExclusive(&g_slh_clear_lock);
+  }
+  return false;
+}
+
 void SlhLog() {
-  char line[400];
-  std::snprintf(line, sizeof(line), "HUD: found on %llu of %llu frames (offscreen-composite %llu), tagged %llu, in use %d; back buffer %ux%u format %u; last batch %llu vertices; unknown %llu, copies %llu, uav %llu, in render pass %llu",
-                g_slh_found.load(), g_slh_evaluates.load(), g_slh_pattern_b.load(), g_slh_tags.load(), g_slh_tagging.load() ? 1 : 0, g_slh_width.load(), g_slh_height.load(), g_slh_format.load(), g_slh_batch_vertices.load(), g_slh_unknown.load(), g_slh_copies_onto_back.load(), g_slh_uav_back.load(), g_slh_in_render_pass.load());
+  char line[440];
+  std::snprintf(line, sizeof(line), "HUD: found on %llu of %llu frames (offscreen-composite %llu, ui %llu inv %d, pair %llu), tagged %llu, in use %d; back buffer %ux%u format %u; last batch %llu vertices; unknown %llu, copies %llu, uav %llu, in render pass %llu",
+                g_slh_found.load(), g_slh_evaluates.load(), g_slh_pattern_b.load(), g_slh_ui_tags.load(), g_slh_latest_ui_invert ? 1 : 0, g_slh_after_tags.load(), g_slh_tags.load(), g_slh_tagging.load() ? 1 : 0, g_slh_width.load(), g_slh_height.load(), g_slh_format.load(), g_slh_batch_vertices.load(), g_slh_unknown.load(), g_slh_copies_onto_back.load(), g_slh_uav_back.load(), g_slh_in_render_pass.load());
   (g_sl_bring ? hsf::slbring::LogLine : hsf::slgame::LogLine)(line);
   if (!g_sl_hud_watch) return;
   AcquireSRWLockShared(&g_slh_lock);
@@ -2358,11 +2707,12 @@ void SlhAtPresent(effect_runtime* runtime) {
     g_slh_height.store(desc.texture.height, std::memory_order_relaxed);
   }
   if (index < SLH_BUFFERS) {
+    bool aged[SLH_BUFFERS] = {};
     AcquireSRWLockExclusive(&g_slh_lock);
     g_slh_watch[index].BeginFrame();
     g_slh_back_drawn[index] = false;
-    g_slh_copied[index] = false;
-    g_slh_any_back_drawn.store(false, std::memory_order_relaxed);
+    g_slh_rtv_back.store(0, std::memory_order_relaxed);
+  g_slh_any_back_drawn.store(false, std::memory_order_relaxed);
     g_slh_offscreen_hud_seen.store(false, std::memory_order_relaxed);
     // A buffer never named as current is still cleared in time, so it cannot hold on to a frame that is over.
     for (uint32_t i = 0; i < SLH_BUFFERS; ++i) {
@@ -2372,10 +2722,28 @@ void SlhAtPresent(effect_runtime* runtime) {
         g_slh_age[i] = 0;
         g_slh_watch[i].BeginFrame();
         g_slh_back_drawn[i] = false;
-        g_slh_copied[i] = false;
+        aged[i] = true;
       }
     }
     ReleaseSRWLockExclusive(&g_slh_lock);
+    AcquireSRWLockExclusive(&g_slh_copy_lock);
+    g_slh_copied[index].store(false, std::memory_order_relaxed);
+    g_slh_after_copied[index] = false;
+    g_slh_back_ui_slot[index] = -1;
+    g_slh_back_ui_invert[index] = false;
+    g_slh_latest_ui_slot = -1;
+    g_slh_latest_ui_draws = 0;
+    g_slh_latest_ui_src = 0;
+    for (uint32_t i = 0; i < SLH_BUFFERS; ++i) {
+      if (aged[i]) {
+        g_slh_copied[i].store(false, std::memory_order_relaxed);
+        g_slh_after_copied[i] = false;
+        g_slh_back_ui_slot[i] = -1;
+        g_slh_back_ui_invert[i] = false;
+      }
+    }
+    SlhDrainRetiredLocked();
+    ReleaseSRWLockExclusive(&g_slh_copy_lock);
   }
   g_slh_frames.fetch_add(1, std::memory_order_relaxed);
   g_slh_on.store(true, std::memory_order_relaxed);
@@ -3738,12 +4106,24 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RES
     feed.dynamic_fps_target = dynamic_target;
     feed.view = static_cast<unsigned>(g_bring_view);
     feed.colour_space = GameColorSpace();
+    Microsoft::WRL::ComPtr<ID3D12Resource> keep_hudless, keep_after, keep_ui;
     if (g_sl_hud || g_hud_enabled) {
       const int b = SlhBufferOf(target.handle);
       if (b >= 0) {
         AcquireSRWLockShared(&g_slh_copy_lock);
-        if (g_slh_copied[b] && g_slh_copy[b]) {
-          feed.hudless = g_slh_copy[b].Get();
+        if (g_slh_copied[b].load(std::memory_order_relaxed) && g_slh_copy[b]) {
+          keep_hudless = g_slh_copy[b];
+          feed.hudless = keep_hudless.Get();
+          if (g_slh_after_copied[b] && g_slh_after_copy[b]) {
+            keep_after = g_slh_after_copy[b];
+            feed.hud_after = keep_after.Get();
+          }
+          const int ui_slot = g_slh_back_ui_slot[b];
+          if (ui_slot >= 0 && ui_slot < SLH_UI_SLOTS && g_slh_ui_copy[ui_slot]) {
+            keep_ui = g_slh_ui_copy[ui_slot];
+            feed.ui_offscreen = keep_ui.Get();
+            feed.ui_offscreen_invert_alpha = g_slh_back_ui_invert[b];
+          }
           feed.ui_recomposition = true;
         }
         ReleaseSRWLockShared(&g_slh_copy_lock);
@@ -10766,6 +11146,7 @@ void RegisterHudEvents() {
   reshade::register_event<reshade::addon_event::copy_resource>(OnSlhCopyResource);
   reshade::register_event<reshade::addon_event::copy_texture_region>(OnSlhCopyRegion);
   reshade::register_event<reshade::addon_event::barrier>(OnSlhBarrier);
+  reshade::register_event<reshade::addon_event::clear_render_target_view>(OnSlhClearRtv);
 }
 
 void StartBring(HMODULE module, bool (*decide)(), bool apex_wanted = false) {
