@@ -284,6 +284,17 @@ void SetEnabled(bool on) {
 
 void SetFrameGeneration(bool wanted) { g_settings.fg_wanted = wanted; }
 
+void SetFlowExtrapolate(int mode) {
+    mode = std::clamp(mode, 0, 2);
+    g_settings.flow_extrapolate = mode;
+    if (mode == 2 && g_ini[0] != L'\0') {
+        WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickYaw", nullptr, g_ini);
+        WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickPitch", nullptr, g_ini);
+        WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickModel", nullptr, g_ini);
+        WritePrivateProfileStringW(L"HSF", L"Reflex2FlowStickDelay", nullptr, g_ini);
+    }
+}
+
 void Stop() {
     g_settings.enabled = false; ClearTurnLatencyOverlay();
     if (!g_hooked) return;

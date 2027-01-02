@@ -207,6 +207,7 @@ bool g_reflex2_beta_seen = false;  // HSF.ini Reflex2BetaSeen: the player has ha
 bool g_reflex2_beta_note = false;  // that note shows in the menu until OK
 void Reflex2TurnedOn();
 bool g_reflex2 = false;        // HSF.ini Reflex2: NVIDIA's Frame Warp on every picture shown (reflex2/reflex2.h). In-game route and HSF's own Streamline route
+int g_reflex2_flow_extrap = 1; // HSF.ini Reflex2FlowExtrapolate: 0 off, 1 auto, 2 force optical-flow camera extrapolation
 uint32_t g_reflex2_key = 0;    // HSF.ini Reflex2Key: turns it on and off in game (0 = none)
 uint32_t g_fg_key = 0;        // HSF.ini FrameGenKey: turns frame generation (Extra) on and off in game (0 = none)
 uint32_t g_osd_key = 0;       // HSF.ini OsdKey: turns the on-screen overlay off, and back to the look it had (0 = none)
@@ -652,6 +653,8 @@ void SaveIni() {
   WritePrivateProfileStringW(L"HSF", L"GpuReserve", g_gpu_reserve ? L"1" : L"0", g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"ReflexBoost", g_reflex_boost ? L"1" : L"0", g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"Reflex2", g_reflex2 ? L"1" : L"0", g_ini_path);
+  swprintf(key, std::size(key), L"%d", std::clamp(g_reflex2_flow_extrap, 0, 2));
+  WritePrivateProfileStringW(L"HSF", L"Reflex2FlowExtrapolate", key, g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"GameQueue1", g_queue_one ? L"1" : L"0", g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"ReflexSleep", g_reflex_sleep ? L"1" : L"0", g_ini_path);
   WritePrivateProfileStringW(L"HSF", L"Score", g_score_enabled ? L"1" : L"0", g_ini_path);
@@ -781,6 +784,10 @@ void PollIni() {
   g_gpu_reserve = GetPrivateProfileIntW(L"HSF", L"GpuReserve", 0, g_ini_path) != 0;
   g_reflex_boost = GetPrivateProfileIntW(L"HSF", L"ReflexBoost", 1, g_ini_path) != 0;
   g_reflex2 = GetPrivateProfileIntW(L"HSF", L"Reflex2", 0, g_ini_path) != 0;
+  g_reflex2_flow_extrap = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"HSF", L"Reflex2FlowExtrapolate", 1, g_ini_path)), 0, 2);
+#ifdef HSF_SL_GAME
+  hsf::reflex2::SetFlowExtrapolate(g_reflex2_flow_extrap);
+#endif
   g_reflex2_beta_seen = GetPrivateProfileIntW(L"HSF", L"Reflex2BetaSeen", 0, g_ini_path) != 0;
   g_reflex2_key = std::min<UINT>(GetPrivateProfileIntW(L"HSF", L"Reflex2Key", 0, g_ini_path), 255);
   g_vk_overlay_window = GetPrivateProfileIntW(L"HSF", L"VkOverlayWindow", 1, g_ini_path) != 0;
@@ -9271,6 +9278,19 @@ bool DrawReflex2() {
   }
   if (g_reflex2 && now == State::RUNNING && warp.hud_moves && !FgEngine().apex_running && !g_sl_bring) ui::SmallWrapped("IF THE HUD MOVES: TURN ON THE GAME'S OWN FRAME GENERATION TOO, WHERE IT HAS ONE", c::AMBER);
   if (g_reflex2 && now == State::FAILED) ui::SmallWrapped("REFLEX 2 DID NOT START: RESTART THE GAME IF YOU ONLY JUST ADDED THE DLL, ELSE SEE HSF.LOG", c::AMBER);
+  if (g_reflex2 && there) {
+    ui::RowLabel("FLOW EXTRAPOLATION", c::DIM);
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Optical-flow camera tracking for games without mouse/stick camera look.\n"
+                        "OFF: input camera only.\n"
+                        "AUTO: uses optical flow unless mouse/stick look is detected (default).\n"
+                        "FORCE: always use optical flow and ignore stick/mouse camera fits (best for sports/auto-camera games like FC).");
+    static const char* const FLOW_EXTRAP[] = {"OFF", "AUTO", "FORCE"};
+    if (ui::Choice("##reflex2flow", FLOW_EXTRAP, 3, &g_reflex2_flow_extrap)) {
+      hsf::reflex2::SetFlowExtrapolate(g_reflex2_flow_extrap);
+      changed = true;
+    }
+  }
 #else
   ui::FeatureButton("##reflex2", "REFLEX 2 BETA", false, c::GREEN, true);
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n\nNot in this game: for now it needs a 64-bit Direct3D 12 game with its own Streamline (DLSS).", WHAT);
